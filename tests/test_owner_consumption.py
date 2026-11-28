@@ -109,6 +109,13 @@ with R.AUDIT_PATH.open("a") as f:
     f.write(json.dumps(rec(now - 30, "bob-pc", 1000)) + "\n")
 check("appended record added", R.aggregate_audit()["by_owner"]["bob"]["input_tokens"] == 1023)
 check("a second view does not count twice", R.aggregate_audit()["by_owner"]["bob"]["input_tokens"] == 1023)
+line = json.dumps(rec(now - 20, "bob-pc", 100000)) + "\n"
+with R.AUDIT_PATH.open("a") as f:
+    f.write(line[:20])  # an append in flight
+check("a partial last line waits", R.aggregate_audit()["by_owner"]["bob"]["input_tokens"] == 1023)
+with R.AUDIT_PATH.open("a") as f:
+    f.write(line[20:])
+check("the completed line counts once", R.aggregate_audit()["by_owner"]["bob"]["input_tokens"] == 101023)
 R.AUDIT_PATH.write_text(json.dumps(rec(now - 10, "bob-pc", 5)) + "\n")
 check("rewritten log rebuilds the sums", R.aggregate_audit()["by_owner"]["bob"]["input_tokens"] == 5)
 
