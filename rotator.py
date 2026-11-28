@@ -921,23 +921,26 @@ def _tail_audit() -> None:
         cache.sig = head
         if size == cache.offset:
             return
+        owners = device_owners()
+        windows = owner_windows()
         f.seek(cache.offset)
-        chunk = f.read()
-    # Consume complete lines only; a trailing partial line (an append in
-    # flight from a writer outside this process) is left for the next call.
-    end = chunk.rfind(b"\n") + 1
-    cache.offset += end
-    owners = device_owners()
-    windows = owner_windows()
-    for line in chunk[:end].splitlines():
-        rec = Audit_record.from_line(line)
-        if rec is None:
-            continue
-        owner = owner_of(rec.device, owners)
-        if rec.ts >= windows.get(owner, (float("-inf"), False))[0]:
-            bump(cache.owners, owner, rec.usage, rec.cost_usd)
-        if rec.ts >= day_ago:
-            cache.records.append(rec)
+        # Line by line, so that even the first read of a long file holds
+        # one line in memory at a time, not the whole file.
+        for line in f:
+            # Consume complete lines only; a trailing partial line (an append
+            # in flight from a writer outside this process) is left for the
+            # next call.
+            if not line.endswith(b"\n"):
+                break
+            cache.offset += len(line)
+            rec = Audit_record.from_line(line)
+            if rec is None:
+                continue
+            owner = owner_of(rec.device, owners)
+            if rec.ts >= windows.get(owner, (float("-inf"), False))[0]:
+                bump(cache.owners, owner, rec.usage, rec.cost_usd)
+            if rec.ts >= day_ago:
+                cache.records.append(rec)
 
 
 def aggregate_owners() -> dict[str, Owner_bucket]:
