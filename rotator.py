@@ -765,21 +765,41 @@ def api_cost(model: str | None, usage: dict) -> float:
     ) / 1_000_000
 
 
-def new_bucket() -> dict:
-    return {"requests": 0, "input_tokens": 0, "output_tokens": 0,
-            "cache_read": 0, "cache_write": 0, "cost_usd": 0.0}
+@dataclass(slots=True)
+class Usage_bucket:
+    """The requests, tokens and API-equivalent $ of a group of audit records -
+    one row of the panel's consumption tables; /rotate/stats sends its fields."""
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    cost_usd: float = 0.0
+
+    def add(self, usage: dict, cost: float, requests: int = 1) -> None:
+        """Add `requests` requests with `usage` (summarize_usage()'s keys) and
+        their cost."""
+        self.requests += requests
+        self.input_tokens += usage.get("input_tokens", 0)
+        self.output_tokens += usage.get("output_tokens", 0)
+        self.cache_read += usage.get("cache_read_input_tokens", 0)
+        self.cache_write += usage.get("cache_creation_input_tokens", 0)
+        self.cost_usd += cost
 
 
-def bump(bucket: dict, key: str, usage: dict, cost: float, requests: int = 1) -> None:
-    """Add `requests` requests with `usage` (summarize_usage()'s keys) and their
-    cost to bucket[key]."""
-    b = bucket.setdefault(key, new_bucket())
-    b["requests"] += requests
-    b["input_tokens"] += usage.get("input_tokens", 0)
-    b["output_tokens"] += usage.get("output_tokens", 0)
-    b["cache_read"] += usage.get("cache_read_input_tokens", 0)
-    b["cache_write"] += usage.get("cache_creation_input_tokens", 0)
-    b["cost_usd"] += cost
+@dataclass(slots=True)
+class Owner_bucket(Usage_bucket):
+    """An owner's row: their Usage_bucket since their last payment."""
+    pro_plan_pln: float = 0.0  # cost_usd as pro_plan_equivalent() prices it
+    since: str | None = None  # their last_payment_date
+
+
+def bump(buckets: dict[str, Usage_bucket], key: str, usage: dict, cost: float) -> None:
+    """Add one request with `usage` and its cost to buckets[key], made when missing."""
+    bucket = buckets.get(key)
+    if bucket is None:
+        bucket = buckets[key] = Usage_bucket()
+    bucket.add(usage, cost)
 
 
 # Consumption by owner: config.json5's "owners" give each device an owner, and
@@ -835,8 +855,8 @@ def pro_plan_equivalent(cost_usd: float) -> float:
 # owners' is a rolling 24h window, so only that window is kept parsed in memory
 # and each call reads just the bytes appended since the previous one — instead
 # of re-parsing the whole (unbounded, append-only) file per panel view. The
-# owners' sums since their payments ("owners", owner -> bucket) are added up
-# as the records go by.
+# owners' sums since their payments ("owners", owner -> Usage_bucket) are
+# added up as the records go by.
 _AUDIT_CACHE: dict = {"offset": 0, "records": deque(), "sig": b"", "owners": {}}
 
 
@@ -891,24 +911,23 @@ def _tail_audit() -> None:
             _AUDIT_CACHE["records"].append(rec)
 
 
-def aggregate_owners() -> dict:
-    """Owner -> their bucket since their last payment, with "pro_plan_pln" (see
-    pro_plan_equivalent) and "since" (last_payment_date). Every configured
+def aggregate_owners() -> dict[str, Owner_bucket]:
+    """Owner -> their Owner_bucket since their last payment. Every configured
     owner and default_owner is listed, used or not. Call after _tail_audit()."""
     names = list(CFG.owners)
     if CFG.default_owner and CFG.default_owner not in names:
         names.append(CFG.default_owner)
     names += [n for n in _AUDIT_CACHE["owners"] if n not in names]
     windows = owner_windows()
-    by_owner: dict = {}
+    by_owner = {}
     for name in names:
-        bucket = by_owner[name] = dict(_AUDIT_CACHE["owners"].get(name) or new_bucket())
         owner = CFG.owners.get(name) or Owner_config()
+        logged = _AUDIT_CACHE["owners"].get(name) or Usage_bucket()
+        bucket = by_owner[name] = Owner_bucket(**asdict(logged), since=owner.last_payment_date)
         if windows.get(name, (0.0, False))[1]:
             for model, usage in owner.initial_consumption_record.usage.items():
-                bump(by_owner, name, usage, api_cost(model, usage), usage.get("requests", 0))
-        bucket["pro_plan_pln"] = pro_plan_equivalent(bucket["cost_usd"])
-        bucket["since"] = owner.last_payment_date
+                bucket.add(usage, api_cost(model, usage), usage.get("requests", 0))
+        bucket.pro_plan_pln = pro_plan_equivalent(bucket.cost_usd)
     return by_owner
 
 
@@ -918,9 +937,9 @@ def aggregate_audit() -> dict:
     now = time.time()
     hour_ago = now - 3600
     day_ago = now - 86400
-    by_device: dict = {}
-    by_model: dict = {}
-    by_account: dict = {}
+    by_device: dict[str, Usage_bucket] = {}
+    by_model: dict[str, Usage_bucket] = {}
+    by_account: dict[str, Usage_bucket] = {}
     device_hour_tokens: dict = {}
     device_hour_reqs: dict = {}
     device_meta: dict = {}
@@ -980,9 +999,12 @@ def aggregate_audit() -> dict:
             "tokens_1h": device_hour_tokens.get(name, 0),
         }
 
-    return {"window": "last 24h", "devices": devices, "by_device": by_device,
-            "by_model": by_model, "by_account": by_account, "alerts": alerts,
-            "by_owner": aggregate_owners(), "pro_plan_pln": CFG.pro_plan_pln}
+    def rows(buckets: dict[str, Usage_bucket]) -> dict[str, dict]:
+        return {key: asdict(bucket) for key, bucket in buckets.items()}
+
+    return {"window": "last 24h", "devices": devices, "by_device": rows(by_device),
+            "by_model": rows(by_model), "by_account": rows(by_account), "alerts": alerts,
+            "by_owner": rows(aggregate_owners()), "pro_plan_pln": CFG.pro_plan_pln}
 
 
 @app.get("/rotate/stats")
