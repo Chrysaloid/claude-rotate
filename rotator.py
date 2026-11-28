@@ -842,9 +842,13 @@ async def rotate_stats(request: Request):
 # The panel's page, style and script live in panel/ and are read per request,
 # so editing them needs no restart. Only the page asks for a device key: the
 # stylesheet and script hold no data — they fetch it from /rotate/status and
-# /rotate/stats with the page's ?key=.
+# /rotate/stats with the page's ?key=. All three are sent with no-cache: without
+# a Cache-Control header a browser may reuse an old panel.js for hours after an
+# edit or deploy, while the page itself comes fresh. no-cache still lets it
+# revalidate with the ETag and get a 304 when nothing changed.
 PANEL_DIR = ROOT / "panel"
 PANEL_ASSETS = {"panel.css": "text/css", "panel.js": "text/javascript"}
+PANEL_HEADERS = {"cache-control": "no-cache"}
 
 
 @app.get("/rotate/panel")
@@ -852,14 +856,14 @@ async def rotate_panel(request: Request):
     if device_from_request(request) is None:
         return JSONResponse({"error": "unknown device key — open /rotate/panel?key=<device key>"},
                             status_code=401)
-    return FileResponse(PANEL_DIR / "panel.html", media_type="text/html")
+    return FileResponse(PANEL_DIR / "panel.html", media_type="text/html", headers=PANEL_HEADERS)
 
 
 @app.get("/rotate/panel/{asset}")
 async def rotate_panel_asset(asset: str):
     if asset not in PANEL_ASSETS:
         return JSONResponse({"error": "not found"}, status_code=404)
-    return FileResponse(PANEL_DIR / asset, media_type=PANEL_ASSETS[asset])
+    return FileResponse(PANEL_DIR / asset, media_type=PANEL_ASSETS[asset], headers=PANEL_HEADERS)
 
 
 async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes):
