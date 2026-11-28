@@ -569,6 +569,14 @@ Anthropic). The device's `CLAUDE_CODE_OAUTH_TOKEN` doesn't match any entry in
 `confidential.json` `devices{}` — re-check the key, or re-run
 `./setup.py add-device` and restart.
 
+**Client gets a 401 with an empty body.** Its address sent a wrong device key
+a moment ago: a wrong key blocks the address that sent it for
+`WRONG_KEY_BLOCK_S` (in `rotator.py`), and until then every request from it
+gets a bare 401, a right key included. The proxy's log (stderr) has a
+`wrong device key from <address>` line for each block, with where the key was
+sent (header, bearer, x-api-key or query) but never the key itself. A request
+with no key at all does not block.
+
 **Client gets a 401 whose error body comes from Anthropic.** The *account
 token* the proxy swapped in was rejected upstream — on a previously working
 account this almost always means the setup token died (revoked, or hit its

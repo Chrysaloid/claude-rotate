@@ -9,7 +9,8 @@ Devices point at this proxy and authenticate with an internal device key:
 "X-Rotate-Device-Key: <device key>" instead of CLAUDE_CODE_OAUTH_TOKEN).
 
 Per request, the proxy:
-  1. maps the device key -> device name (401 if unknown),
+  1. maps the device key -> device name (401 if unknown; a wrong key also
+     blocks the sending address for WRONG_KEY_BLOCK_S),
   2. swaps in the active account's real setup-token,
   3. forwards to api.anthropic.com (transparent, incl. SSE streaming),
   4. records usage + account utilization (from anthropic-ratelimit-unified-*
@@ -65,6 +66,12 @@ HOP = {
     "te", "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding",
     DEVICE_KEY_HEADER,  # the device key never goes upstream
 }
+# A wrong device key blocks the address that sent it for WRONG_KEY_BLOCK_S
+# seconds: until then every request from it gets a bare 401, its key not even
+# looked at, so guessing keys runs at one guess per block per address. The
+# bare 401 does not say that a block is on.
+WRONG_KEY_BLOCK_S = 10.0
+BLOCKED_UNTIL: dict[str, float] = {}  # client address -> time.time() its block ends
 
 app = FastAPI()
 client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(600.0, connect=15.0))
@@ -602,19 +609,73 @@ async def rotate_status(request: Request):
     }
 
 
-def device_from_request(request: Request) -> str | None:
+def presented_device_key(request: Request) -> tuple[str, str]:
+    """The device key a request carries and where it carries it ("header",
+    "bearer", "x-api-key" or "query"); ("", "") when it carries none."""
     # A device that keeps its own claude.ai login (so features that talk to
     # claude.ai directly - Claude in Chrome, claude.ai connectors, /usage - keep
     # working) sends its key in DEVICE_KEY_HEADER via ANTHROPIC_CUSTOM_HEADERS;
     # its Authorization then carries that login's token, which is never forwarded.
     key = request.headers.get(DEVICE_KEY_HEADER, "")
     if key:
-        return DEVICE_BY_KEY.get(key)
+        return key, "header"
     auth = request.headers.get("authorization", "")
-    key = auth[7:] if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+    if auth.lower().startswith("bearer "):
+        key, where = auth[7:], "bearer"
+    else:
+        key, where = request.headers.get("x-api-key", ""), "x-api-key"
     if not key:
-        key = request.query_params.get("key", "")
-    return DEVICE_BY_KEY.get(key)
+        key, where = request.query_params.get("key", ""), "query"
+    return (key, where) if key else ("", "")
+
+
+def device_from_request(request: Request) -> str | None:
+    """The device whose key the request carries, or None. A key that matches no
+    device is logged and blocks the sending address (WRONG_KEY_BLOCK_S); a
+    request with no key at all - a browser fetching /favicon.ico next to the
+    panel - is refused without a block."""
+    key, where = presented_device_key(request)
+    if not key:
+        return None
+    device = DEVICE_BY_KEY.get(key)
+    if device is None:
+        block_wrong_key_sender(request, where, len(key))
+    return device
+
+
+def block_wrong_key_sender(request: Request, where: str, key_length: int) -> None:
+    """Block the request's address and log it. The key itself is never logged:
+    it may be a real secret sent to the wrong place, such as a client's own
+    claude.ai token."""
+    now = time.time()
+    address = request.client.host if request.client else "?"
+    if len(BLOCKED_UNTIL) > 1000:  # drop ended blocks, so many addresses cannot grow it forever
+        for ended in [a for a, until in BLOCKED_UNTIL.items() if until <= now]:
+            del BLOCKED_UNTIL[ended]
+    BLOCKED_UNTIL[address] = now + WRONG_KEY_BLOCK_S
+    print(f"warning: wrong device key from {address} ({key_length}-char key in {where}, "
+          f"{request.method} {request.url.path}); address blocked for {WRONG_KEY_BLOCK_S:g}s",
+          file=sys.stderr)
+
+
+class BlockedAddressGuard:
+    """ASGI middleware: a request from a blocked address gets a bare 401 before
+    any route sees it. Plain ASGI rather than @app.middleware("http"), whose
+    BaseHTTPMiddleware wraps every streamed SSE reply."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            client = scope.get("client")
+            if BLOCKED_UNTIL.get(client[0] if client else "?", 0.0) > time.time():
+                await Response(status_code=401)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(BlockedAddressGuard)
 
 
 PRICES = CFG.prices_per_mtok  # see DEFAULT_PRICES

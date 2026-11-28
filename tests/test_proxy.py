@@ -1,11 +1,13 @@
 """End-to-end tests for the claude-rotate HTTP layer against a mocked
 Anthropic upstream (httpx.MockTransport) via the real ASGI app:
 
-auth, header rewriting, SSE relay, quota-429 rotate+retry, burst-429 pacing,
+auth and the wrong-key block, header rewriting, SSE relay, quota-429 rotate+retry, burst-429 pacing,
 429 passthrough when hold is off, hold-until-reset, and the admin endpoints.
 """
 import asyncio
+import contextlib
 import gzip
+import io
 import json
 import sys
 import tempfile
@@ -38,6 +40,7 @@ R.CFG.devices = {"laptop": "devkey-1"}
 R.THRESHOLD, R.THRESHOLD_7D = 0.8, 0.98
 R.STRATEGY, R.COOLDOWN_S, R.SWITCH_MARGIN, R.CF_MARGIN_S = "consume-first", 300, 0.05, 3600
 R.HOLD_MAX_S = 0
+R.WRONG_KEY_BLOCK_S = 0  # on only in section 2c, so a wrong key elsewhere blocks nothing
 
 
 def fresh_state(active="a", accounts=None):
@@ -61,9 +64,10 @@ def use_upstream(handler):
                                  base_url=R.UPSTREAM, timeout=30.0)
 
 
-def call(path="/v1/messages", key="devkey-1", body=None, headers=None, method="POST"):
+def call(path="/v1/messages", key="devkey-1", body=None, headers=None, method="POST",
+         address="127.0.0.1"):
     async def _go():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app),
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app, client=(address, 123)),
                                      base_url="http://proxy", timeout=30.0) as ac:
             hdrs = {"authorization": f"Bearer {key}"} if key else {}
             hdrs.update(headers or {})
@@ -143,6 +147,32 @@ check("device key header not forwarded upstream", seen["device-header"] is None)
 check("audit names the header's device", audit_recs()[-1]["device"] == "laptop")
 check("unknown device key header → 401 even with a known bearer",
       call(headers={"x-rotate-device-key": "wrong-key"}).status_code == 401)
+
+# --- 2c. a wrong key blocks its address for a while; a missing key does not --
+fresh_state()
+use_upstream(header_handler)
+R.WRONG_KEY_BLOCK_S = 10.0
+R.BLOCKED_UNTIL.clear()
+check("no key at all → 401 without a block", call(key=None).status_code == 401 and not R.BLOCKED_UNTIL)
+log = io.StringIO()
+with contextlib.redirect_stderr(log):
+    r = call(key="wrong-secret-key")
+check("wrong key → the usual 401 body", r.status_code == 401
+      and r.json()["error"]["type"] == "authentication_error")
+check("wrong key blocks its address", R.BLOCKED_UNTIL.get("127.0.0.1", 0) > time.time() + 9)
+check("wrong key logged with address and place, never the key itself",
+      "127.0.0.1" in log.getvalue() and "bearer" in log.getvalue()
+      and "wrong-secret-key" not in log.getvalue())
+r = call()
+check("blocked address: even a right key gets a bare 401", r.status_code == 401 and r.content == b"")
+check("blocked address: every route refused", call(path="/rotate/panel/panel.css", key=None,
+                                                   method="GET").status_code == 401)
+check("blocked requests do not extend the block", R.BLOCKED_UNTIL["127.0.0.1"] < time.time() + 10)
+check("other addresses unaffected", call(address="10.0.0.2").status_code == 200)
+R.BLOCKED_UNTIL["127.0.0.1"] = time.time() - 1
+check("block over → the right key works again", call().status_code == 200)
+R.BLOCKED_UNTIL.clear()
+R.WRONG_KEY_BLOCK_S = 0
 
 # --- 3. SSE relay ------------------------------------------------------------
 fresh_state()
