@@ -302,6 +302,9 @@ check("panel css served", r.status_code == 200 and "text/css" in r.headers["cont
 r = call(path="/rotate/panel/panel.js", key=None, method="GET")
 check("panel js served", r.status_code == 200 and "javascript" in r.headers["content-type"]
       and "function refresh" in r.text)
+check("panel page and assets sent with no-cache",
+      all(call(path=p, key=None, method="GET").headers.get("cache-control") == "no-cache"
+          for p in ("/rotate/panel?key=devkey-1", "/rotate/panel/panel.css", "/rotate/panel/panel.js")))
 check("panel assets whitelisted", call(path="/rotate/panel/panel.html", key=None,
                                        method="GET").status_code == 404)
 
