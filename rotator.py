@@ -816,11 +816,10 @@ def aggregate_audit() -> dict:
 
     # Roster covers every registered device, traffic or not.
     devices = {}
-    for name, key in CFG.devices.items():
+    for name in CFG.devices:
         meta = device_meta.get(name, {})
         last_ts = meta.get("last_ts")
         devices[name] = {
-            "key_suffix": "…" + key[-4:],
             "online": bool(last_ts and now - last_ts < 600),
             "last_seen_min": round((now - last_ts) / 60) if last_ts else None,
             "last_model": meta.get("last_model"),

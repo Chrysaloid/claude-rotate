@@ -733,7 +733,10 @@ commercial or shared, use the API with metered billing instead.
   secrets out of `config.json5` means the settings can be shown, diffed or
   synced to the server without them.
 - Device keys authenticate devices to the proxy only; revoke one by deleting
-  its entry in `confidential.json` and restarting.
+  its entry in `confidential.json` and restarting. `./setup.py add-device`
+  mints 128 random bits per key, and a wrong key blocks the sending address
+  for a while (see Troubleshooting), so guessing one over the network is
+  hopeless; the panel shows no part of any key.
 - Don't expose port 8484 to the public internet; bind to a tailnet/LAN
   interface or keep `bind: 0.0.0.0` behind a firewall.
 

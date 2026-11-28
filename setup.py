@@ -158,7 +158,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 def register_device(name: str) -> str:
     """Mint a key for `name`, store it (dropping any placeholder) and return it."""
-    key = f"dev-{name}-{secrets.token_hex(8)}"
+    key = f"dev-{name}-{secrets.token_hex(16)}"  # 128 random bits; the name part is guessable
     confidential = load_confidential()
     devices = {k: v for k, v in confidential.devices.items() if PLACEHOLDER not in v}
     devices[name] = key

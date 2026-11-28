@@ -106,7 +106,8 @@ check("idle device offline, never seen",
       devs["idle-dev"]["online"] is False and devs["idle-dev"]["last_seen_min"] is None)
 check("roster last-hour counters", devs["ci-box"]["req_1h"] == 1
       and devs["ci-box"]["tokens_1h"] == 6_000_010)
-check("roster shows key suffix", devs["laptop"]["key_suffix"] == "…abcd")
+check("roster reveals no part of any device key",
+      "abcd" not in json.dumps(devs, ensure_ascii=False))
 check("roster last model/account", devs["laptop"]["last_model"] == "claude-opus-5"
       and devs["laptop"]["last_account"] == "a")
 
