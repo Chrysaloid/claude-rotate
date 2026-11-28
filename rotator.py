@@ -41,7 +41,8 @@ import httpx
 import json5
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (FileResponse, JSONResponse, Response,
+                               StreamingResponse)
 
 import codex_image
 from confidential import CONFIDENTIAL_SECTIONS, read_confidential
@@ -847,7 +848,7 @@ def owner_windows() -> dict[str, tuple[float, bool]]:
 
 def pro_plan_equivalent(cost_usd: float) -> float:
     """API-equivalent $ as the share of a month of Pro plans they would use up,
-    priced in zł: a month is 52/12 weekly limits."""
+    priced in zł: a month is 52/12 ≈ 4.333 weekly limits."""
     return cost_usd / (52 / 12 * CFG.weekly_usd_limit) * CFG.pro_plan_pln
 
 
@@ -861,7 +862,7 @@ class Audit_cache:
     """What _tail_audit() has read of audit.jsonl so far."""
     offset: int = 0  # bytes consumed: complete lines only
     sig: bytes = b""  # the file's first 64 bytes when last read, to tell a rewritten file
-    records: deque[dict] = field(default_factory=deque)  # the last 24h's records, oldest first, each with "_ts"
+    records: deque["Audit_record"] = field(default_factory=deque)  # the last 24h's records, oldest first
     owners: dict[str, Usage_bucket] = field(default_factory=dict)  # owner -> their records since their payment
 
     def reset(self) -> None:
@@ -875,9 +876,34 @@ class Audit_cache:
 _AUDIT_CACHE = Audit_cache()
 
 
-def _tail_audit() -> None:
-    import datetime as dt
+@dataclass(slots=True)
+class Audit_record:
+    """What the panel's stats read of an audit.jsonl line."""
+    ts: float  # epoch seconds, from the line's "ts"
+    device: str = "?"
+    model: str | None = None
+    account: str | None = None
+    usage: dict = field(default_factory=dict)  # summarize_usage()'s keys; empty when the reply had none
+    cost_usd: float = 0.0  # api_cost() of model and usage
 
+    @classmethod
+    def from_line(cls, line: bytes) -> "Audit_record | None":
+        """The record on an audit.jsonl line; None for a line that is no JSON
+        object or has no parsable "ts"."""
+        import datetime as dt
+
+        try:
+            data = json.loads(line)
+            ts = dt.datetime.strptime(data.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except (json.JSONDecodeError, ValueError, AttributeError, TypeError):
+            return None
+        usage = data.get("usage") or {}
+        model = data.get("model")
+        return cls(ts=ts, device=data.get("device", "?"), model=model, account=data.get("account"),
+                   usage=usage, cost_usd=api_cost(model, usage))
+
+
+def _tail_audit() -> None:
     cache = _AUDIT_CACHE
     if not AUDIT_PATH.exists():
         cache.reset()
@@ -904,20 +930,13 @@ def _tail_audit() -> None:
     owners = device_owners()
     windows = owner_windows()
     for line in chunk[:end].splitlines():
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
+        rec = Audit_record.from_line(line)
+        if rec is None:
             continue
-        try:
-            rec["_ts"] = dt.datetime.strptime(
-                rec.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
-        except ValueError:
-            continue
-        owner = owner_of(rec.get("device", "?"), owners)
-        if rec["_ts"] >= windows.get(owner, (float("-inf"), False))[0]:
-            bump(cache.owners, owner, rec.get("usage") or {},
-                 api_cost(rec.get("model"), rec.get("usage") or {}))
-        if rec["_ts"] >= day_ago:
+        owner = owner_of(rec.device, owners)
+        if rec.ts >= windows.get(owner, (float("-inf"), False))[0]:
+            bump(cache.owners, owner, rec.usage, rec.cost_usd)
+        if rec.ts >= day_ago:
             cache.records.append(rec)
 
 
@@ -957,29 +976,25 @@ def aggregate_audit() -> dict:
 
     _tail_audit()
     records = _AUDIT_CACHE.records
-    while records and records[0]["_ts"] < day_ago:
+    while records and records[0].ts < day_ago:
         records.popleft()
     for rec in records:
-        usage = rec.get("usage") or {}
-        ts = rec["_ts"]
-        cost = api_cost(rec.get("model"), usage)
-        dev = rec.get("device", "?")
+        dev = rec.device
         meta = device_meta.setdefault(dev, {})
-        if ts >= meta.get("last_ts", 0):
-            meta.update({"last_ts": ts, "last_model": rec.get("model"),
-                         "last_account": rec.get("account")})
-        bump(by_device, rec.get("device", "?"), usage, cost)
-        bump(by_model, rec.get("model") or "?", usage, cost)
-        bump(by_account, rec.get("account", "?"), usage, cost)
-        if ts >= hour_ago:
-            total = sum(usage.get(k, 0) for k in (
+        if rec.ts >= meta.get("last_ts", 0):
+            meta.update({"last_ts": rec.ts, "last_model": rec.model,
+                         "last_account": rec.account})
+        bump(by_device, dev, rec.usage, rec.cost_usd)
+        bump(by_model, rec.model or "?", rec.usage, rec.cost_usd)
+        bump(by_account, rec.account or "?", rec.usage, rec.cost_usd)
+        if rec.ts >= hour_ago:
+            total = sum(rec.usage.get(k, 0) for k in (
                 "input_tokens", "output_tokens", "cache_creation_input_tokens"))
-            device_hour_tokens[rec.get("device", "?")] = (
-                device_hour_tokens.get(rec.get("device", "?"), 0) + total)
+            device_hour_tokens[dev] = device_hour_tokens.get(dev, 0) + total
             device_hour_reqs[dev] = device_hour_reqs.get(dev, 0) + 1
-            model = rec.get("model") or ""
+            model = rec.model or ""
             if any(p in model for p in ALERT_CFG.expensive_model_patterns):
-                key = f'{rec.get("device", "?")} / {model}'
+                key = f"{dev} / {model}"
                 expensive_hour[key] = expensive_hour.get(key, 0) + 1
 
     alerts = []

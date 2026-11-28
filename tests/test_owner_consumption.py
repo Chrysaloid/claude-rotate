@@ -45,6 +45,7 @@ def use_log(records):
     with R.AUDIT_PATH.open("w") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
+        f.write("[1, 2]\n")  # JSON but no object: skipped, not a crash
     R._AUDIT_CACHE.reset()
     return R.aggregate_audit()
 
