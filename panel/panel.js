@@ -1,9 +1,13 @@
 "use strict";
 const KEY = new URLSearchParams(location.search).get("key");
 function fmt(n) {return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n)}
-function table(el, data) {
-	let h = "<tr><th></th><th>req</th><th>in</th><th>out</th><th>cache r</th><th>cache w</th><th>$ equiv</th></tr>";
-	for (const [k, v] of Object.entries(data)) h += `<tr><td>${k}</td><td>${v.requests}</td><td>${fmt(v.input_tokens)}</td><td>${fmt(v.output_tokens)}</td><td>${fmt(v.cache_read)}</td><td>${fmt(v.cache_write)}</td><td>$${v.cost_usd.toFixed(2)}</td></tr>`;
+// extra_columns: [{title, cell(row) -> html}, ...] after the $ equiv column;
+// label(key, row) -> the first cell's html.
+function table(el, data, extra_columns = [], label = k => k) {
+	let h = "<tr><th></th><th>req</th><th>in</th><th>out</th><th>cache r</th><th>cache w</th><th>$ equiv</th>" +
+		extra_columns.map(c => `<th>${c.title}</th>`).join("") + "</tr>";
+	for (const [k, v] of Object.entries(data)) h += `<tr><td>${label(k, v)}</td><td>${v.requests}</td><td>${fmt(v.input_tokens)}</td><td>${fmt(v.output_tokens)}</td><td>${fmt(v.cache_read)}</td><td>${fmt(v.cache_write)}</td><td>$${v.cost_usd.toFixed(2)}</td>` +
+		extra_columns.map(c => `<td>${c.cell(v)}</td>`).join("") + "</tr>";
 	el.innerHTML = h;
 }
 // A usage gauge; its white mark is the share of the window already elapsed,
@@ -47,6 +51,10 @@ async function refresh() {
 	document.getElementById("accounts").innerHTML = h;
 	document.getElementById("alerts").innerHTML = stats.alerts.length ?
 		stats.alerts.map(a => `<div class="alert-${a.level}">⚠ ${a.text}</div>`).join("") : "none";
+	// pro_plan_pln: the $ equiv as the zł share of a month of Pro plans (rotator.pro_plan_equivalent).
+	table(document.getElementById("t-owner"), stats.by_owner,
+		[{title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł`}],
+		(k, v) => k + (v.since ? ` <span class="muted">since ${v.since}</span>` : ""));
 	table(document.getElementById("t-device"), stats.by_device);
 	table(document.getElementById("t-model"), stats.by_model);
 	table(document.getElementById("t-account"), stats.by_account);
