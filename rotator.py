@@ -855,9 +855,24 @@ def pro_plan_equivalent(cost_usd: float) -> float:
 # owners' is a rolling 24h window, so only that window is kept parsed in memory
 # and each call reads just the bytes appended since the previous one — instead
 # of re-parsing the whole (unbounded, append-only) file per panel view. The
-# owners' sums since their payments ("owners", owner -> Usage_bucket) are
-# added up as the records go by.
-_AUDIT_CACHE: dict = {"offset": 0, "records": deque(), "sig": b"", "owners": {}}
+# owners' sums since their payments are added up as the records go by.
+@dataclass(slots=True)
+class Audit_cache:
+    """What _tail_audit() has read of audit.jsonl so far."""
+    offset: int = 0  # bytes consumed: complete lines only
+    sig: bytes = b""  # the file's first 64 bytes when last read, to tell a rewritten file
+    records: deque[dict] = field(default_factory=deque)  # the last 24h's records, oldest first, each with "_ts"
+    owners: dict[str, Usage_bucket] = field(default_factory=dict)  # owner -> their records since their payment
+
+    def reset(self) -> None:
+        """Forget everything read: the file is gone or no longer the one read."""
+        self.offset = 0
+        self.sig = b""
+        self.records.clear()
+        self.owners.clear()
+
+
+_AUDIT_CACHE = Audit_cache()
 
 
 def _tail_audit() -> None:
@@ -865,10 +880,7 @@ def _tail_audit() -> None:
 
     cache = _AUDIT_CACHE
     if not AUDIT_PATH.exists():
-        cache["offset"] = 0
-        cache["sig"] = b""
-        cache["records"].clear()
-        cache["owners"].clear()
+        cache.reset()
         return
     day_ago = time.time() - 86400
     with AUDIT_PATH.open("rb") as f:
@@ -878,19 +890,17 @@ def _tail_audit() -> None:
         # rotated or rewritten out from under us — the cached window no
         # longer describes this file, so rebuild from the top. (Size alone
         # can't catch truncate-and-rewrite-bigger; the head fingerprint can.)
-        if size < cache["offset"] or not head.startswith(cache["sig"]):
-            cache["offset"] = 0
-            cache["records"].clear()
-            cache["owners"].clear()
-        cache["sig"] = head
-        if size == cache["offset"]:
+        if size < cache.offset or not head.startswith(cache.sig):
+            cache.reset()
+        cache.sig = head
+        if size == cache.offset:
             return
-        f.seek(cache["offset"])
+        f.seek(cache.offset)
         chunk = f.read()
     # Consume complete lines only; a trailing partial line (an append in
     # flight from a writer outside this process) is left for the next call.
     end = chunk.rfind(b"\n") + 1
-    cache["offset"] += end
+    cache.offset += end
     owners = device_owners()
     windows = owner_windows()
     for line in chunk[:end].splitlines():
@@ -905,10 +915,10 @@ def _tail_audit() -> None:
             continue
         owner = owner_of(rec.get("device", "?"), owners)
         if rec["_ts"] >= windows.get(owner, (float("-inf"), False))[0]:
-            bump(cache["owners"], owner, rec.get("usage") or {},
+            bump(cache.owners, owner, rec.get("usage") or {},
                  api_cost(rec.get("model"), rec.get("usage") or {}))
         if rec["_ts"] >= day_ago:
-            _AUDIT_CACHE["records"].append(rec)
+            cache.records.append(rec)
 
 
 def aggregate_owners() -> dict[str, Owner_bucket]:
@@ -917,12 +927,12 @@ def aggregate_owners() -> dict[str, Owner_bucket]:
     names = list(CFG.owners)
     if CFG.default_owner and CFG.default_owner not in names:
         names.append(CFG.default_owner)
-    names += [n for n in _AUDIT_CACHE["owners"] if n not in names]
+    names += [n for n in _AUDIT_CACHE.owners if n not in names]
     windows = owner_windows()
     by_owner = {}
     for name in names:
         owner = CFG.owners.get(name) or Owner_config()
-        logged = _AUDIT_CACHE["owners"].get(name) or Usage_bucket()
+        logged = _AUDIT_CACHE.owners.get(name) or Usage_bucket()
         bucket = by_owner[name] = Owner_bucket(**asdict(logged), since=owner.last_payment_date)
         if windows.get(name, (0.0, False))[1]:
             for model, usage in owner.initial_consumption_record.usage.items():
@@ -946,7 +956,7 @@ def aggregate_audit() -> dict:
     expensive_hour: dict = {}
 
     _tail_audit()
-    records = _AUDIT_CACHE["records"]
+    records = _AUDIT_CACHE.records
     while records and records[0]["_ts"] < day_ago:
         records.popleft()
     for rec in records:

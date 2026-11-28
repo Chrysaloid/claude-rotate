@@ -45,8 +45,7 @@ def use_log(records):
     with R.AUDIT_PATH.open("w") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
-    R._AUDIT_CACHE.update(offset=0, sig=b"", owners={})
-    R._AUDIT_CACHE["records"].clear()
+    R._AUDIT_CACHE.reset()
     return R.aggregate_audit()
 
 
