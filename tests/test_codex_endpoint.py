@@ -36,6 +36,7 @@ R.AUDIT_PATH = tmp / "audit.jsonl"
 R.save_state = lambda: None
 R.DEVICE_BY_KEY = {"devkey-1": "aimedia"}
 R.CFG.devices = {"aimedia": "devkey-1"}
+R.WRONG_KEY_BLOCK_S = 0  # the wrong-key block has its own test in test_proxy.py
 R.THRESHOLD, R.THRESHOLD_7D = 0.8, 0.98
 for n in ("p1", "p2"):
     (tmp / n).mkdir()

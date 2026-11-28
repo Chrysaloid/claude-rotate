@@ -81,6 +81,7 @@ def test_add_account_and_device():
         data = confidential(tmp)
         assert data["accounts"] == {"acct-1": "sk-ant-oat01-one"}
         assert data["devices"]["laptop"].startswith("dev-laptop-") and data["devices"]["laptop"] in out
+        assert len(data["devices"]["laptop"]) == len("dev-laptop-") + 32  # 128 random bits
         cfg = R.load_config()
         assert [a.name for a in cfg.accounts] == ["acct-1"]
 
