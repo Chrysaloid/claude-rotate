@@ -38,6 +38,25 @@
     util_warn: 0.8,                                       // warn when an account's 5h window reaches this utilization
   },
 
+  // The panel's consumption by owner (from last payment). Each owner lists their devices - old names too, since an
+  // audit record keeps the name it was made under - and is counted from last_payment_date (ISO 8601; left out =
+  // everything). initial_consumption_record holds usage the audit log does not: it stands in for the owner's records
+  // before its date, and counts while that date is at or after last_payment_date.
+  owners: {
+    // "alice": {
+    //   devices: ["alice-laptop", "alice-phone"],
+    //   last_payment_date: "2026-11-01",
+    //   initial_consumption_record: {
+    //     usage: {"claude-opus-5": {requests: 10, input_tokens: 100, output_tokens: 5000,
+    //                               cache_read_input_tokens: 90000, cache_creation_input_tokens: 20000}},
+    //     date: "2026-11-05T12:00:00+01:00",
+    //   },
+    // },
+  },
+  default_owner: null,            // owns every device no owner lists; null leaves them "(no owner)"
+  weekly_usd_limit: 300.0,        // the owners' "Pro equiv" column: the API-equivalent $ a Pro plan's weekly limit is worth,
+  pro_plan_pln: 89.99,            // and a Pro plan's monthly price in zł: $ equiv / (52/12 * weekly_usd_limit) * pro_plan_pln
+
   codex: {                        // image generation through the Codex CLI (`./setup.py add-codex-account`)
     bin: "codex",                 // the Codex CLI to run
     model: "gpt-6.1-sol",         // model for `codex exec`

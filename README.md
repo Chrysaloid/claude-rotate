@@ -354,6 +354,11 @@ rate-limit headers:
   own headers), active account, reset countdowns.
 - **Alerts** — device over N tokens/hour, expensive-model usage (Opus/Fable),
   account near the switch threshold. Thresholds in `config.json5`.
+- **Consumption by owner (from last payment)** — the devices grouped by their
+  owner (`owners` in `config.json5`), each owner's whole audit log since their
+  `last_payment_date`, plus usage from before the log
+  (`initial_consumption_record`); next to the cost-equivalent column, the same
+  as a share of a month of Pro plans in zł.
 - **Consumption (24h)** — by device / model / account, with a *cost-equivalent*
   column: what the usage would cost at API list prices (incl. cache read 0.1× /
   write 1.25×) — i.e. what the subscriptions are saving you.
@@ -472,6 +477,12 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `prices_per_mtok` | substring-matched `[input, output]` $ per MTok for the cost columns |
 | `alerts` | `device_tokens_per_hour`, `expensive_model_patterns`, `util_warn` (each optional) |
 | `codex` | the Codex CLI's `bin`, `model`, `reasoning_effort`, `timeout_s`, `concurrency` |
+| `owners{}` | `name → {devices, last_payment_date, initial_consumption_record}` for the panel's consumption by owner; a device belongs to one owner |
+| `owners.<name>.devices` | the owner's device names, old ones included (an audit record keeps the name it was made under) |
+| `owners.<name>.last_payment_date` | ISO 8601 date (or date and time); only usage from then on is counted; left out = all of it |
+| `owners.<name>.initial_consumption_record` | `{usage: {model → {requests, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}}, date}`: usage the audit log does not hold, up to `date`; it replaces the owner's audit records before `date` and counts while `date` is at or after `last_payment_date` |
+| `default_owner` | owns every device that no owner lists |
+| `weekly_usd_limit`, `pro_plan_pln` | the owners' Pro equiv column: `$ equiv / (52/12 × weekly_usd_limit) × pro_plan_pln` |
 
 ### Rotation policy
 

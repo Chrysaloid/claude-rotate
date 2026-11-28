@@ -124,6 +124,25 @@ class Codex_config:
     concurrency: int = 2  # images generated at once
 
 
+@dataclass(slots=True)
+class Consumption_record:
+    """An owner's usage up to `date` that the audit log does not hold - made
+    before the proxy, say, or in a log since pruned. It stands in for the
+    owner's audit records before `date`, which are then not counted."""
+    usage: dict[str, dict[str, int]]  # model id -> summarize_usage()'s keys, plus "requests"
+    date: str  # ISO 8601; a date alone, or a time without an offset, is local time
+
+
+@dataclass(slots=True)
+class Owner_config:
+    """An entry of config.json5's "owners": the devices one person owns, for
+    the panel's consumption by owner since their last payment."""
+    # Device names, old ones too: an audit record keeps the name it was made under.
+    devices: list[str] = field(default_factory=list)
+    last_payment_date: str | None = None  # ISO 8601, like Consumption_record.date; None = count everything
+    initial_consumption_record: Consumption_record | None = None
+
+
 # API list prices per MTok (input, output), matched by substring of the model id.
 # Cost columns are *API-equivalent* dollars: what this usage would cost pay-per-token.
 # config.json5's "prices_per_mtok" replaces this table as a whole.
@@ -155,6 +174,48 @@ class Config:
     prices_per_mtok: dict[str, list[float]] = field(default_factory=lambda: dict(DEFAULT_PRICES))
     alerts: Alerts_config = field(default_factory=Alerts_config)
     codex: Codex_config = field(default_factory=Codex_config)
+    owners: dict[str, Owner_config] = field(default_factory=dict)  # owner name -> Owner_config
+    default_owner: str | None = None  # owns every device no owner lists
+    weekly_usd_limit: float = 300.0  # API-equivalent $ a Pro plan's weekly limit is worth
+    pro_plan_pln: float = 89.99  # a Pro plan's monthly price in zł
+
+
+def parse_iso_ts(value: str | None) -> float | None:
+    """`value`, an ISO 8601 date or date and time, as epoch seconds; a date
+    alone, or a time without an offset, is local time. None for None, and for
+    a value that does not parse - owner_from_json warns about those."""
+    import datetime as dt
+
+    if value is None:
+        return None
+    try:
+        return dt.datetime.fromisoformat(str(value)).timestamp()
+    except ValueError:
+        return None
+
+
+def owner_from_json(name: str, data: dict | None) -> Owner_config:
+    """An "owners" entry. A malformed initial_consumption_record, or one whose
+    date does not parse, is dropped with a warning rather than stop the proxy;
+    a last_payment_date that does not parse warns too, and counts everything."""
+    where = f"config.json5 owners {name!r}"
+    owner = from_json(Owner_config, data or {}, where)
+    if owner.last_payment_date is not None and parse_iso_ts(owner.last_payment_date) is None:
+        print(f"warning: {where} last_payment_date {owner.last_payment_date!r} is no ISO 8601 "
+              "date; counting all of their usage", file=sys.stderr)
+    record = owner.initial_consumption_record
+    if record is not None:
+        try:
+            record = from_json(Consumption_record, record, f"{where} initial_consumption_record")
+        except TypeError as e:  # usage or date missing
+            print(f"warning: ignoring {where} initial_consumption_record ({e})", file=sys.stderr)
+            record = None
+        if record is not None and parse_iso_ts(record.date) is None:
+            print(f"warning: ignoring {where} initial_consumption_record: its date "
+                  f"{record.date!r} is no ISO 8601 date", file=sys.stderr)
+            record = None
+        owner.initial_consumption_record = record
+    return owner
 
 
 def load_config() -> Config:
@@ -215,6 +276,9 @@ def load_config() -> Config:
         cfg["alerts"] = from_json(Alerts_config, cfg["alerts"] or {}, "config.json5 alerts")
     if "codex" in cfg:
         cfg["codex"] = from_json(Codex_config, cfg["codex"] or {}, "config.json5 codex")
+    if "owners" in cfg:
+        cfg["owners"] = {name: owner_from_json(name, data)
+                         for name, data in (cfg["owners"] or {}).items()}
     return from_json(Config, {**cfg, "accounts": loaded, "codex_accounts": codex,
                               "devices": devices}, "config.json5")
 
@@ -701,11 +765,79 @@ def api_cost(model: str | None, usage: dict) -> float:
     ) / 1_000_000
 
 
-# Incremental tail of audit.jsonl: every stat aggregate_audit() serves is a
-# rolling 24h window, so only that window is kept parsed in memory and each
-# call reads just the bytes appended since the previous one — instead of
-# re-parsing the whole (unbounded, append-only) file per panel view.
-_AUDIT_CACHE: dict = {"offset": 0, "records": deque(), "sig": b""}
+def new_bucket() -> dict:
+    return {"requests": 0, "input_tokens": 0, "output_tokens": 0,
+            "cache_read": 0, "cache_write": 0, "cost_usd": 0.0}
+
+
+def bump(bucket: dict, key: str, usage: dict, cost: float, requests: int = 1) -> None:
+    """Add `requests` requests with `usage` (summarize_usage()'s keys) and their
+    cost to bucket[key]."""
+    b = bucket.setdefault(key, new_bucket())
+    b["requests"] += requests
+    b["input_tokens"] += usage.get("input_tokens", 0)
+    b["output_tokens"] += usage.get("output_tokens", 0)
+    b["cache_read"] += usage.get("cache_read_input_tokens", 0)
+    b["cache_write"] += usage.get("cache_creation_input_tokens", 0)
+    b["cost_usd"] += cost
+
+
+# Consumption by owner: config.json5's "owners" give each device an owner, and
+# the panel sums each owner's audit records since their last payment, plus the
+# initial_consumption_record when it is dated at or after that payment.
+NO_OWNER = "(no owner)"  # a device no owner lists, with no default_owner either
+
+
+def device_owners() -> dict[str, str]:
+    """Device name -> its owner, for the devices some owner lists. A device
+    listed by two owners stays with the first, with a warning."""
+    owners: dict[str, str] = {}
+    for name, owner in CFG.owners.items():
+        for device in owner.devices:
+            if device in owners and owners[device] != name:
+                print(f"warning: config.json5 owners: {device!r} is owned by {owners[device]!r} "
+                      f"already, not by {name!r} too", file=sys.stderr)
+                continue
+            owners[device] = name
+    return owners
+
+
+def owner_of(device: str, owners: dict[str, str]) -> str:
+    """The owner of `device`, given device_owners()."""
+    return owners.get(device) or CFG.default_owner or NO_OWNER
+
+
+def owner_windows() -> dict[str, tuple[float, bool]]:
+    """Owner -> (the time from which their audit records count, whether their
+    initial_consumption_record counts), for every configured owner. Records
+    count from the last payment; a counted initial record covers everything
+    before its date, so records count from that date then."""
+    windows = {}
+    for name, owner in CFG.owners.items():
+        paid = parse_iso_ts(owner.last_payment_date)
+        since = paid if paid is not None else float("-inf")
+        record = owner.initial_consumption_record
+        record_ts = parse_iso_ts(record.date) if record is not None else None
+        if record_ts is not None and record_ts >= since:
+            windows[name] = (record_ts, True)
+        else:
+            windows[name] = (since, False)
+    return windows
+
+
+def pro_plan_equivalent(cost_usd: float) -> float:
+    """API-equivalent $ as the share of a month of Pro plans they would use up,
+    priced in zł: a month is 52/12 weekly limits."""
+    return cost_usd / (52 / 12 * CFG.weekly_usd_limit) * CFG.pro_plan_pln
+
+
+# Incremental tail of audit.jsonl: every stat aggregate_audit() serves but the
+# owners' is a rolling 24h window, so only that window is kept parsed in memory
+# and each call reads just the bytes appended since the previous one — instead
+# of re-parsing the whole (unbounded, append-only) file per panel view. The
+# owners' sums since their payments ("owners", owner -> bucket) are added up
+# as the records go by.
+_AUDIT_CACHE: dict = {"offset": 0, "records": deque(), "sig": b"", "owners": {}}
 
 
 def _tail_audit() -> None:
@@ -716,6 +848,7 @@ def _tail_audit() -> None:
         cache["offset"] = 0
         cache["sig"] = b""
         cache["records"].clear()
+        cache["owners"].clear()
         return
     day_ago = time.time() - 86400
     with AUDIT_PATH.open("rb") as f:
@@ -728,6 +861,7 @@ def _tail_audit() -> None:
         if size < cache["offset"] or not head.startswith(cache["sig"]):
             cache["offset"] = 0
             cache["records"].clear()
+            cache["owners"].clear()
         cache["sig"] = head
         if size == cache["offset"]:
             return
@@ -737,6 +871,8 @@ def _tail_audit() -> None:
     # flight from a writer outside this process) is left for the next call.
     end = chunk.rfind(b"\n") + 1
     cache["offset"] += end
+    owners = device_owners()
+    windows = owner_windows()
     for line in chunk[:end].splitlines():
         try:
             rec = json.loads(line)
@@ -747,12 +883,38 @@ def _tail_audit() -> None:
                 rec.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
         except ValueError:
             continue
+        owner = owner_of(rec.get("device", "?"), owners)
+        if rec["_ts"] >= windows.get(owner, (float("-inf"), False))[0]:
+            bump(cache["owners"], owner, rec.get("usage") or {},
+                 api_cost(rec.get("model"), rec.get("usage") or {}))
         if rec["_ts"] >= day_ago:
             _AUDIT_CACHE["records"].append(rec)
 
 
+def aggregate_owners() -> dict:
+    """Owner -> their bucket since their last payment, with "pro_plan_pln" (see
+    pro_plan_equivalent) and "since" (last_payment_date). Every configured
+    owner and default_owner is listed, used or not. Call after _tail_audit()."""
+    names = list(CFG.owners)
+    if CFG.default_owner and CFG.default_owner not in names:
+        names.append(CFG.default_owner)
+    names += [n for n in _AUDIT_CACHE["owners"] if n not in names]
+    windows = owner_windows()
+    by_owner: dict = {}
+    for name in names:
+        bucket = by_owner[name] = dict(_AUDIT_CACHE["owners"].get(name) or new_bucket())
+        owner = CFG.owners.get(name) or Owner_config()
+        if windows.get(name, (0.0, False))[1]:
+            for model, usage in owner.initial_consumption_record.usage.items():
+                bump(by_owner, name, usage, api_cost(model, usage), usage.get("requests", 0))
+        bucket["pro_plan_pln"] = pro_plan_equivalent(bucket["cost_usd"])
+        bucket["since"] = owner.last_payment_date
+    return by_owner
+
+
 def aggregate_audit() -> dict:
-    """Roll up the last 24h of audit.jsonl by device/model/account, with alerts."""
+    """Roll up the last 24h of audit.jsonl by device/model/account, with alerts,
+    and each owner's consumption since their last payment."""
     now = time.time()
     hour_ago = now - 3600
     day_ago = now - 86400
@@ -763,16 +925,6 @@ def aggregate_audit() -> dict:
     device_hour_reqs: dict = {}
     device_meta: dict = {}
     expensive_hour: dict = {}
-
-    def bump(bucket, key, usage, cost):
-        b = bucket.setdefault(key, {"requests": 0, "input_tokens": 0, "output_tokens": 0,
-                                    "cache_read": 0, "cache_write": 0, "cost_usd": 0.0})
-        b["requests"] += 1
-        b["input_tokens"] += usage.get("input_tokens", 0)
-        b["output_tokens"] += usage.get("output_tokens", 0)
-        b["cache_read"] += usage.get("cache_read_input_tokens", 0)
-        b["cache_write"] += usage.get("cache_creation_input_tokens", 0)
-        b["cost_usd"] += cost
 
     _tail_audit()
     records = _AUDIT_CACHE["records"]
@@ -829,7 +981,8 @@ def aggregate_audit() -> dict:
         }
 
     return {"window": "last 24h", "devices": devices, "by_device": by_device,
-            "by_model": by_model, "by_account": by_account, "alerts": alerts}
+            "by_model": by_model, "by_account": by_account, "alerts": alerts,
+            "by_owner": aggregate_owners(), "pro_plan_pln": CFG.pro_plan_pln}
 
 
 @app.get("/rotate/stats")
