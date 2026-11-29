@@ -828,21 +828,28 @@ def owner_of(device: str, owners: dict[str, str]) -> str:
     return owners.get(device) or CFG.default_owner or NO_OWNER
 
 
-def owner_windows() -> dict[str, tuple[float, bool]]:
-    """Owner -> (the time from which their audit records count, whether their
-    initial_consumption_record counts), for every configured owner. Records
-    count from the last payment; a counted initial record covers everything
-    before its date, so records count from that date then."""
-    windows = {}
+@dataclass(slots=True, frozen=True)
+class Owner_window:
+    """Which of an owner's consumption counts. The defaults are an owner with
+    no last payment and no initial_consumption_record: every record counts."""
+    since: float = float("-inf")  # epoch seconds from which their audit records count
+    initial_record_counts: bool = False  # whether their initial_consumption_record counts
+
+
+def owner_windows() -> dict[str, Owner_window]:
+    """Owner -> their Owner_window, for every configured owner. Records count
+    from the last payment; a counted initial record covers everything before
+    its date, so records count from that date then."""
+    windows: dict[str, Owner_window] = {}
     for name, owner in CFG.owners.items():
         paid = parse_iso_ts(owner.last_payment_date)
         since = paid if paid is not None else float("-inf")
         record = owner.initial_consumption_record
         record_ts = parse_iso_ts(record.date) if record is not None else None
         if record_ts is not None and record_ts >= since:
-            windows[name] = (record_ts, True)
+            windows[name] = Owner_window(since=record_ts, initial_record_counts=True)
         else:
-            windows[name] = (since, False)
+            windows[name] = Owner_window(since=since)
     return windows
 
 
@@ -940,7 +947,7 @@ def _tail_audit() -> None:
             if rec is None:
                 continue
             owner = owner_of(rec.device, owners)
-            if rec.ts >= windows.get(owner, (float("-inf"), False))[0]:
+            if rec.ts >= windows.get(owner, Owner_window()).since:
                 bump(cache.owners, owner, rec.usage, rec.cost_usd)
             latest = cache.last_seen.get(rec.device)
             if latest is None or rec.ts >= latest.ts:
@@ -962,7 +969,7 @@ def aggregate_owners() -> dict[str, Owner_bucket]:
         owner = CFG.owners.get(name) or Owner_config()
         logged = _AUDIT_CACHE.owners.get(name) or Usage_bucket()
         bucket = by_owner[name] = Owner_bucket(**asdict(logged), since=owner.last_payment_date)
-        if windows.get(name, (0.0, False))[1]:
+        if windows.get(name, Owner_window()).initial_record_counts:
             for model, usage in owner.initial_consumption_record.usage.items():
                 bucket.add(usage, api_cost(model, usage), usage.get("requests", 0))
         bucket.pro_plan_pln = pro_plan_equivalent(bucket.cost_usd)
