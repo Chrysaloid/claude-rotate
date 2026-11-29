@@ -1018,9 +1018,11 @@ def aggregate_audit() -> dict:
     # Roster covers every registered device, traffic or not; a device with no
     # record anywhere in the log is the only one never seen.
     devices = {}
+    owners = device_owners()
     for name in CFG.devices:
         latest = _AUDIT_CACHE.last_seen.get(name)
         devices[name] = {
+            "owner": owner_of(name, owners),
             "online": bool(latest and now - latest.ts < 600),
             "last_seen_min": round((now - latest.ts) / 60) if latest else None,
             "last_model": latest.model if latest else None,

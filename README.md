@@ -348,7 +348,8 @@ rate-limit headers:
 
 ![account quota gauges with reset countdowns](screenshots/accounts.png)
 
-- **Devices** — every registered device: online status, last seen, last model,
+- **Devices** — every registered device: its owner (as in the consumption-by-owner
+  table below), online status, last seen, last model,
   which account its traffic rode (those three from the whole audit log, so
   "never" means no request at all), requests + tokens in the last hour.
 - **Accounts** — live 5-hour and weekly utilization gauges (from Anthropic's

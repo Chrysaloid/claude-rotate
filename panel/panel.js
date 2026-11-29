@@ -23,7 +23,7 @@ async function refresh() {
 	const [st, stats] = await Promise.all([
 		fetch("/rotate/status?key=" + KEY).then(r => r.json()),
 		fetch("/rotate/stats?key=" + KEY).then(r => r.json())]);
-	let rh = "<tr><th>device</th><th>status</th><th>last seen</th><th>last model</th><th>via account</th><th>req 1h</th><th>tokens 1h</th></tr>";
+	let rh = "<tr><th>device</th><th>owner</th><th>status</th><th>last seen</th><th>last model</th><th>via account</th><th>req 1h</th><th>tokens 1h</th></tr>";
 	for (const [name, d] of Object.entries(stats.devices || {})) {
 		const status = d.online ? '<span class="active">● online</span>' : '<span class="muted">○ idle</span>';
 		// last_seen_min comes from the whole audit log: null only for a device with no request in it at all.
@@ -31,7 +31,7 @@ async function refresh() {
 			d.last_seen_min < 60 ? d.last_seen_min + " min ago" :
 			d.last_seen_min < 48 * 60 ? (d.last_seen_min / 60).toFixed(1) + " h ago" :
 			(d.last_seen_min / 1440).toFixed(1) + " d ago";
-		rh += `<tr><td>${name}</td><td>${status}</td><td>${seen}</td><td>${d.last_model || "—"}</td><td>${d.last_account || "—"}</td><td>${d.req_1h}</td><td>${fmt(d.tokens_1h)}</td></tr>`;
+		rh += `<tr><td>${name}</td><td>${d.owner}</td><td>${status}</td><td>${seen}</td><td>${d.last_model || "—"}</td><td>${d.last_account || "—"}</td><td>${d.req_1h}</td><td>${fmt(d.tokens_1h)}</td></tr>`;
 	}
 	document.getElementById("t-roster").innerHTML = rh;
 	let h = "";
