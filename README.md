@@ -477,6 +477,7 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `consume_first_margin_s` | proactive switch only if the candidate's weekly reset is this much sooner (default 3600) |
 | `hold_max_s` | when *every* account is spent, hold the request open up to this long waiting for a window reset instead of returning 429 (default 0 = off) |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cache hit]` $ per MTok for the cost columns, by substring of the model id; the first pattern the id contains wins, so put a version (`opus-5-5`) before its family (`opus`). A missing cache-hit price, and the 5-minute and 1-hour cache writes (a write not reported as 5-minute is a 1-hour one), are factors of the input price: `DEFAULT_CACHE_READ_FACTOR`, `CACHE_WRITE_5M_FACTOR` and `CACHE_WRITE_1H_FACTOR` in `rotator.py` |
+| `long_prompt_prices_per_mtok` | `pattern → {over_tokens, price}`: a request whose prompt (input + cache reads + cache writes) is over `over_tokens` costs `price` (like a `prices_per_mtok` entry) instead; matched like `prices_per_mtok`. An `initial_consumption_record` sums many requests, so it never gets these prices |
 | `alerts` | `device_tokens_per_hour`, `expensive_model_patterns`, `util_warn` (each optional) |
 | `codex` | the Codex CLI's `bin`, `model`, `reasoning_effort`, `timeout_s`, `concurrency` |
 | `owners{}` | `name → {devices, last_payment_date, initial_consumption_record}` for the panel's consumption by owner; a device belongs to one owner |

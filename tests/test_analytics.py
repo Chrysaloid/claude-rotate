@@ -60,6 +60,10 @@ p_in, p_out, p_hit = R.price_for("claude-sonnet-4-5-20250929")
 check("older sonnet at the family price", (p_in, p_out) == (3.0, 15.0) and abs(p_hit - 0.3) < 1e-12)
 check("fable priced", R.price_for("claude-fable-5") == (10.0, 50.0, 1.0)
       and R.price_for("claude-fable-5-2") == (8.0, 40.0, 0.2))
+check("haiku 5.5 short prompt at its base price", R.price_for("claude-haiku-5-5", 100_000)[:2] == (0.10, 0.50))
+check("haiku 5.5 long prompt at its long-prompt price", R.price_for("claude-haiku-5-5", 100_001) == (0.50, 2.50, 0.05))
+check("unknown prompt size at the base price", R.price_for("claude-haiku-5-5")[:2] == (0.10, 0.50))
+check("a long prompt on another model at its base price", R.price_for("claude-opus-5-5", 900_000) == (4.0, 20.0, 0.2))
 check("unknown model → default", R.price_for("weird-model-9")[:2] == tuple(R.DEFAULT_PRICE))
 check("None model → default", R.price_for(None)[:2] == tuple(R.DEFAULT_PRICE))
 
@@ -75,9 +79,24 @@ u.cache_creation_5m_input_tokens = 5_000_000
 check("cost_usd caps the 5-minute writes at all writes", abs(u.cost_usd - 36.75) < 1e-9)
 u = R.Token_usage(model="claude-opus-5-5", cache_read_input_tokens=1_000_000)
 check("cost_usd at the model's own cache-hit price", abs(u.cost_usd - 0.2) < 1e-9)
+u = R.Token_usage(model="claude-haiku-5-5", input_tokens=1_000, cache_read_input_tokens=99_001,
+                  output_tokens=1_000_000)
+# a prompt of 1,000 + 99,001 = 100,001 tokens: 0.001 * 0.50 + 0.099001 * 0.05 + 2.50
+check("cost_usd of a long prompt at the long-prompt price",
+      abs(u.cost_usd - (0.001 * 0.50 + 0.099001 * 0.05 + 2.50)) < 1e-9)
+m = R.Model_consumption(model="claude-haiku-5-5", input_tokens=1_000, cache_read_input_tokens=99_001,
+                        output_tokens=1_000_000, requests=3)
+check("a Model_consumption sums requests: never a long-prompt price",
+      m.request_prompt_tokens is None and abs(m.cost_usd - (0.001 * 0.10 + 0.099001 * 0.01 + 0.50)) < 1e-9)
 check("cost_usd of empty usage is 0", R.Token_usage(model="claude-opus-5").cost_usd == 0.0)
 check("cost_usd without a model at the default price",
       abs(R.Token_usage(input_tokens=1_000_000).cost_usd - R.DEFAULT_PRICE[0]) < 1e-9)
+
+# --- long_prompt_prices_from_json: entries as dataclasses, a malformed one dropped ---
+parsed = R.long_prompt_prices_from_json({"haiku-5-5": {"over_tokens": 100_000, "price": [0.5, 2.5]},
+                                         "broken": {"price": [1.0, 2.0]}, "not-an-object": 5})
+check("long-prompt prices parsed, malformed entries dropped",
+      parsed == {"haiku-5-5": R.Long_prompt_price(over_tokens=100_000, price=[0.5, 2.5])})
 
 # --- Token_usage.from_api: missing or null counts are 0, other keys dropped ---
 check("from_api fills zeros and drops extras",
