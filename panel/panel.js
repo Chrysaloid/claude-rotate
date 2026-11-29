@@ -65,4 +65,20 @@ async function refresh() {
 		st.recent_events.map(e => `<div>${e.ts} — ${e.from} → ${e.to} (${e.reason})</div>`).join("") : "none";
 	document.getElementById("upd").textContent = "updated " + new Date().toLocaleTimeString();
 }
-refresh(); setInterval(refresh, 10000);
+// Poll only while the page is visible: a background tab fetches nothing, and
+// coming back to it refreshes at once instead of showing stale numbers.
+let timer = null;
+function start_polling() {
+	if (timer !== null) return;
+	refresh();
+	timer = setInterval(refresh, 10000);
+}
+function stop_polling() {
+	clearInterval(timer);
+	timer = null;
+}
+document.addEventListener("visibilitychange", () => {
+	if (document.hidden) stop_polling();
+	else start_polling();
+});
+if (!document.hidden) start_polling();
