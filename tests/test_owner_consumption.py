@@ -62,14 +62,15 @@ check("record with a bad date is dropped", R.owner_from_json(
 check("null owner entry is an empty owner", R.owner_from_json("x", None) == R.Owner_config())
 parsed = R.owner_from_json("x", {"initial_consumption_record": {
     "usage": {"claude-haiku-4-5": {"requests": 2, "output_tokens": 9}}, "date": "2026-11-02"}})
-check("record usage parsed into Model_consumption",
+check("record usage parsed into Model_consumption, the key as its model",
       parsed.initial_consumption_record.usage
-      == {"claude-haiku-4-5": R.Model_consumption(requests=2, output_tokens=9)})
+      == {"claude-haiku-4-5": R.Model_consumption(model="claude-haiku-4-5", requests=2, output_tokens=9)})
 check("record whose model usage is no object is dropped", R.owner_from_json(
     "x", {"initial_consumption_record": {"usage": {"m": 5}, "date": "2026-11-02"}}).initial_consumption_record is None)
 
 # --- aggregate: payment window, initial record, default owner, old device names ---
-MILLION_HAIKU = R.Model_consumption(requests=3, input_tokens=1_000_000)  # $1 at haiku's input price
+MILLION_HAIKU = R.Model_consumption(model="claude-haiku-4-5", requests=3,
+                                    input_tokens=1_000_000)  # $1 at haiku's input price
 R.CFG.owners = {
     # paid 10 days ago; the record (5 days ago) replaces the log before it
     "alice": R.Owner_config(devices=["alice-pc", "alice-old-name"], last_payment_date=iso(now - 10 * DAY),
@@ -105,7 +106,7 @@ check("bob: log since the payment, record dated before it left out",
 check("a device listed twice stays with its first owner", owners["carol"]["input_tokens"] == 29)
 check("default owner takes unlisted devices", owners["dave"]["input_tokens"] == 31)
 check("since = last_payment_date", owners["bob"]["since"] == iso(now - 2 * DAY) and owners["dave"]["since"] is None)
-alice_cost = R.api_cost("claude-haiku-4-5", R.Token_usage(input_tokens=1_000_000 + 30))
+alice_cost = R.Token_usage(model="claude-haiku-4-5", input_tokens=1_000_000 + 30).cost_usd
 check("record priced like the log", abs(owners["alice"]["cost_usd"] - alice_cost) < 1e-9)
 check("pro_plan_pln = $ / (52/12 * weekly limit) * plan price",
       abs(owners["alice"]["pro_plan_pln"] - alice_cost / (52 / 12 * 300.0) * 89.99) < 1e-9)
