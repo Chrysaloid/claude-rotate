@@ -936,7 +936,7 @@ class Audit_record:
 
         try:
             data = json.loads(line)
-            ts = dt.datetime.strptime(data.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            ts = dt.datetime.fromisoformat(data.get("ts", "")).timestamp()
             usage = Token_usage.from_api(data.get("usage") or {}, data.get("model"))
         except (json.JSONDecodeError, ValueError, AttributeError, TypeError):
             return None
