@@ -56,7 +56,7 @@ async function refresh() {
 		stats.alerts.map(a => `<div class="alert-${a.level}">⚠ ${a.text}</div>`).join("") : "none";
 	// pro_plan_pln: the $ equiv as the zł share of a month of Pro plans (rotator.pro_plan_equivalent).
 	table(document.getElementById("t-owner"), stats.by_owner,
-		[{title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł`}],
+		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł` }],
 		(k, v) => k + (v.since ? ` <span class="muted">since ${v.since}</span>` : ""));
 	table(document.getElementById("t-device"), stats.by_device);
 	table(document.getElementById("t-model"), stats.by_model);
