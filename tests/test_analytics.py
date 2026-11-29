@@ -111,4 +111,15 @@ check("roster reveals no part of any device key",
 check("roster last model/account", devs["laptop"]["last_model"] == "claude-opus-5"
       and devs["laptop"]["last_account"] == "a")
 
+# A device whose only record is older than the 24h window is still seen.
+R.CFG.devices["old-pc"] = "key-old-mnop"
+with R.AUDIT_PATH.open("a") as f:
+    f.write(json.dumps(rec(now - 3 * 86400, "old-pc", "claude-haiku-4-5", "b", inp=5)) + "\n")
+devs = R.aggregate_audit()["devices"]
+check("device seen only before the 24h window: last seen kept",
+      devs["old-pc"]["online"] is False and devs["old-pc"]["last_seen_min"] == round(3 * 86400 / 60)
+      and devs["old-pc"]["last_model"] == "claude-haiku-4-5" and devs["old-pc"]["last_account"] == "b")
+check("...and left out of the 24h tables", "old-pc" not in R.aggregate_audit()["by_device"])
+check("device with no record at all: never seen", devs["idle-dev"]["last_seen_min"] is None)
+
 print(f"\nall {PASS} checks passed")

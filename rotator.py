@@ -856,7 +856,8 @@ def pro_plan_equivalent(cost_usd: float) -> float:
 # owners' is a rolling 24h window, so only that window is kept parsed in memory
 # and each call reads just the bytes appended since the previous one — instead
 # of re-parsing the whole (unbounded, append-only) file per panel view. The
-# owners' sums since their payments are added up as the records go by.
+# owners' sums since their payments, and each device's latest record, are
+# kept up to date as the records go by.
 @dataclass(slots=True)
 class Audit_cache:
     """What _tail_audit() has read of audit.jsonl so far."""
@@ -864,6 +865,7 @@ class Audit_cache:
     sig: bytes = b""  # the file's first 64 bytes when last read, to tell a rewritten file
     records: deque["Audit_record"] = field(default_factory=deque)  # the last 24h's records, oldest first
     owners: dict[str, Usage_bucket] = field(default_factory=dict)  # owner -> their records since their payment
+    last_seen: dict[str, "Audit_record"] = field(default_factory=dict)  # device -> its latest record in the whole log
 
     def reset(self) -> None:
         """Forget everything read: the file is gone or no longer the one read."""
@@ -871,6 +873,7 @@ class Audit_cache:
         self.sig = b""
         self.records.clear()
         self.owners.clear()
+        self.last_seen.clear()
 
 
 _AUDIT_CACHE = Audit_cache()
@@ -939,6 +942,9 @@ def _tail_audit() -> None:
             owner = owner_of(rec.device, owners)
             if rec.ts >= windows.get(owner, (float("-inf"), False))[0]:
                 bump(cache.owners, owner, rec.usage, rec.cost_usd)
+            latest = cache.last_seen.get(rec.device)
+            if latest is None or rec.ts >= latest.ts:
+                cache.last_seen[rec.device] = rec
             if rec.ts >= day_ago:
                 cache.records.append(rec)
 
@@ -965,7 +971,8 @@ def aggregate_owners() -> dict[str, Owner_bucket]:
 
 def aggregate_audit() -> dict:
     """Roll up the last 24h of audit.jsonl by device/model/account, with alerts,
-    and each owner's consumption since their last payment."""
+    each owner's consumption since their last payment, and the device roster,
+    whose last seen / model / account come from the whole log."""
     now = time.time()
     hour_ago = now - 3600
     day_ago = now - 86400
@@ -974,7 +981,6 @@ def aggregate_audit() -> dict:
     by_account: dict[str, Usage_bucket] = {}
     device_hour_tokens: dict = {}
     device_hour_reqs: dict = {}
-    device_meta: dict = {}
     expensive_hour: dict = {}
 
     _tail_audit()
@@ -983,10 +989,6 @@ def aggregate_audit() -> dict:
         records.popleft()
     for rec in records:
         dev = rec.device
-        meta = device_meta.setdefault(dev, {})
-        if rec.ts >= meta.get("last_ts", 0):
-            meta.update({"last_ts": rec.ts, "last_model": rec.model,
-                         "last_account": rec.account})
         bump(by_device, dev, rec.usage, rec.cost_usd)
         bump(by_model, rec.model or "?", rec.usage, rec.cost_usd)
         bump(by_account, rec.account or "?", rec.usage, rec.cost_usd)
@@ -1013,16 +1015,16 @@ def aggregate_audit() -> dict:
         if u >= ALERT_CFG.util_warn:
             alerts.append({"level": "warn", "text": f"{name} 5h window at {u:.0%} (switch threshold {threshold(name):.0%})"})
 
-    # Roster covers every registered device, traffic or not.
+    # Roster covers every registered device, traffic or not; a device with no
+    # record anywhere in the log is the only one never seen.
     devices = {}
     for name in CFG.devices:
-        meta = device_meta.get(name, {})
-        last_ts = meta.get("last_ts")
+        latest = _AUDIT_CACHE.last_seen.get(name)
         devices[name] = {
-            "online": bool(last_ts and now - last_ts < 600),
-            "last_seen_min": round((now - last_ts) / 60) if last_ts else None,
-            "last_model": meta.get("last_model"),
-            "last_account": meta.get("last_account"),
+            "online": bool(latest and now - latest.ts < 600),
+            "last_seen_min": round((now - latest.ts) / 60) if latest else None,
+            "last_model": latest.model if latest else None,
+            "last_account": latest.account if latest else None,
             "req_1h": device_hour_reqs.get(name, 0),
             "tokens_1h": device_hour_tokens.get(name, 0),
         }
