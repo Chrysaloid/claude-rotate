@@ -148,11 +148,18 @@ class Token_usage:
         return cls(model=model, **usage_counts(usage))
 
     @property
+    def request_prompt_tokens(self) -> int | None:
+        """The prompt of the one request these counts are - input, cache reads
+        and cache writes - which picks a long-prompt price; None when the counts
+        sum many requests."""
+        return self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens
+
+    @property
     def cost_usd(self) -> float:
-        """API-equivalent $ at the model's price_for(): input + output + cache
-        reads at the model's cache-hit price + cache writes at
-        CACHE_WRITE_5M_FACTOR or CACHE_WRITE_1H_FACTOR times the input price."""
-        p_in, p_out, p_cache_read = price_for(self.model)
+        """API-equivalent $ at the price_for() the model and the request's prompt
+        get: input + output + cache reads at the cache-hit price + cache writes
+        at CACHE_WRITE_5M_FACTOR or CACHE_WRITE_1H_FACTOR times the input price."""
+        p_in, p_out, p_cache_read = price_for(self.model, self.request_prompt_tokens)
         writes_5m = min(self.cache_creation_5m_input_tokens, self.cache_creation_input_tokens)
         writes_1h = self.cache_creation_input_tokens - writes_5m
         return (
@@ -181,8 +188,14 @@ def usage_counts(usage: dict) -> dict[str, int]:
 
 @dataclass(slots=True)
 class Model_consumption(Token_usage):
-    """One model's entry of a Consumption_record: its tokens and requests."""
+    """One model's entry of a Consumption_record: its tokens and requests,
+    priced without long-prompt prices - the size of each prompt is not known."""
     requests: int = 0
+
+    @property
+    def request_prompt_tokens(self) -> int | None:
+        """None: these counts sum many requests."""
+        return None
 
 
 @dataclass(slots=True)
@@ -219,12 +232,42 @@ DEFAULT_PRICES = {
     "sonnet-5-5": [2.0, 10.0, 0.10],
     "sonnet-5": [2.0, 10.0],
     "sonnet": [3.0, 15.0],
-    "haiku-5-5": [0.10, 0.50],  # prompts up to 100k tokens; the dearer longer ones are not told apart
+    "haiku-5-5": [0.10, 0.50],  # a long prompt: DEFAULT_LONG_PROMPT_PRICES
     "haiku": [1.0, 5.0],
 }
 DEFAULT_CACHE_READ_FACTOR = 0.1  # the API's cache-hit price on most models, times input
 CACHE_WRITE_5M_FACTOR = 1.25  # a 5-minute cache write, times input
 CACHE_WRITE_1H_FACTOR = 2.0  # a 1-hour cache write, times input
+
+
+@dataclass(slots=True)
+class Long_prompt_price:
+    """An entry of config.json5's "long_prompt_prices_per_mtok": the price of a
+    request whose prompt - input, cache reads and cache writes - is over
+    over_tokens, in place of its prices_per_mtok one."""
+    over_tokens: int
+    price: list[float]  # like a prices_per_mtok entry
+
+
+# The prices of long prompts, matched like DEFAULT_PRICES but on their own: the
+# first pattern the model id contains whose over_tokens the prompt exceeds.
+# config.json5's "long_prompt_prices_per_mtok" replaces this table as a whole.
+DEFAULT_LONG_PROMPT_PRICES = {
+    "haiku-5-5": Long_prompt_price(over_tokens=100_000, price=[0.50, 2.50]),
+}
+
+
+def long_prompt_prices_from_json(data: dict | None) -> dict[str, Long_prompt_price]:
+    """config.json5's "long_prompt_prices_per_mtok" as Long_prompt_price
+    dataclasses; a malformed entry is dropped with a warning."""
+    prices = {}
+    for pattern, entry in (data or {}).items():
+        where = f"config.json5 long_prompt_prices_per_mtok {pattern!r}"
+        try:
+            prices[pattern] = from_json(Long_prompt_price, entry, where)
+        except (TypeError, AttributeError) as e:  # over_tokens or price missing, or no JSON object
+            print(f"warning: ignoring {where} ({e})", file=sys.stderr)
+    return prices
 
 
 @dataclass(slots=True)
@@ -245,6 +288,8 @@ class Config:
     consume_first_margin_s: float = 3600
     hold_max_s: float = 0  # 0 = return 429 when every account is spent
     prices_per_mtok: dict[str, list[float]] = field(default_factory=lambda: dict(DEFAULT_PRICES))
+    long_prompt_prices_per_mtok: dict[str, Long_prompt_price] = field(
+        default_factory=lambda: dict(DEFAULT_LONG_PROMPT_PRICES))
     alerts: Alerts_config = field(default_factory=Alerts_config)
     codex: Codex_config = field(default_factory=Codex_config)
     owners: dict[str, Owner_config] = field(default_factory=dict)  # owner name -> Owner_config
@@ -355,6 +400,8 @@ def load_config() -> Config:
         cfg["alerts"] = from_json(Alerts_config, cfg["alerts"] or {}, "config.json5 alerts")
     if "codex" in cfg:
         cfg["codex"] = from_json(Codex_config, cfg["codex"] or {}, "config.json5 codex")
+    if "long_prompt_prices_per_mtok" in cfg:
+        cfg["long_prompt_prices_per_mtok"] = long_prompt_prices_from_json(cfg["long_prompt_prices_per_mtok"])
     if "owners" in cfg:
         cfg["owners"] = {name: owner_from_json(name, data)
                          for name, data in (cfg["owners"] or {}).items()}
@@ -822,15 +869,21 @@ app.add_middleware(BlockedAddressGuard)
 
 
 PRICES = CFG.prices_per_mtok  # see DEFAULT_PRICES
+LONG_PROMPT_PRICES = CFG.long_prompt_prices_per_mtok  # see DEFAULT_LONG_PROMPT_PRICES
 DEFAULT_PRICE = [5.0, 25.0]  # a model matching no pattern
 ALERT_CFG = CFG.alerts
 
 
-def price_for(model: str | None) -> tuple[float, float, float]:
-    """`model`'s $ per MTok (input, output, cache hit): the first PRICES pattern
-    its id contains, else DEFAULT_PRICE; a price list without a cache hit gets
-    DEFAULT_CACHE_READ_FACTOR times its input."""
-    price = next((p for pat, p in PRICES.items() if model and pat in model), DEFAULT_PRICE)
+def price_for(model: str | None, prompt_tokens: int | None = None) -> tuple[float, float, float]:
+    """$ per MTok (input, output, cache hit) of a request to `model` with a
+    prompt of `prompt_tokens` (None = unknown): the first LONG_PROMPT_PRICES
+    entry whose pattern the id contains and whose over_tokens the prompt
+    exceeds, else the first PRICES pattern the id contains, else DEFAULT_PRICE.
+    A price list without a cache hit gets DEFAULT_CACHE_READ_FACTOR times its
+    input."""
+    long = next((lp.price for pat, lp in LONG_PROMPT_PRICES.items()
+                 if model and pat in model and prompt_tokens is not None and prompt_tokens > lp.over_tokens), None)
+    price = long or next((p for pat, p in PRICES.items() if model and pat in model), DEFAULT_PRICE)
     p_in, p_out = price[0], price[1]
     return p_in, p_out, price[2] if len(price) > 2 else p_in * DEFAULT_CACHE_READ_FACTOR
 

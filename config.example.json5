@@ -41,8 +41,15 @@
     "sonnet-5-5": [2.0, 10.0, 0.10],
     "sonnet-5": [2.0, 10.0],
     sonnet: [3.0, 15.0],
-    "haiku-5-5": [0.10, 0.50],    // prompts up to 100k tokens; the dearer longer ones are not told apart
+    "haiku-5-5": [0.10, 0.50],    // a long prompt: long_prompt_prices_per_mtok
     haiku: [1.0, 5.0],
+  },
+  // A request whose prompt - input, cache reads and cache writes - is over over_tokens costs `price` (like a
+  // prices_per_mtok entry) instead; the first pattern the model id contains whose over_tokens the prompt exceeds
+  // wins. An initial_consumption_record sums many requests, so it never gets these prices. This table replaces the
+  // default one as a whole.
+  long_prompt_prices_per_mtok: {
+    "haiku-5-5": {over_tokens: 100000, price: [0.50, 2.50]},
   },
 
   alerts: {                       // the panel's alerts; a key left out keeps its default
