@@ -127,35 +127,56 @@ class Codex_config:
 
 @dataclass(slots=True)
 class Token_usage:
-    """The tokens one model used, the counts under the API's own key names -
-    TOKEN_USAGE_KEYS, the keys summarize_usage() writes into an audit record -
-    and their API-equivalent cost."""
+    """The tokens one model used - TOKEN_USAGE_KEYS, the keys summarize_usage()
+    writes into an audit record - and their API-equivalent cost. The counts are
+    the API's own top-level "usage" keys, plus cache_creation_5m_input_tokens:
+    the share of the cache writes that the API's nested "cache_creation"
+    reports as ephemeral_5m_input_tokens."""
     model: str | None = None  # prices the tokens; no key of the API's "usage"
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_input_tokens: int = 0
-    cache_creation_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0  # every cache write, 5-minute and 1-hour
+    # The 5-minute writes among them; the rest are priced as 1-hour writes, the
+    # TTL Claude Code writes with - so is a record that predates this count.
+    cache_creation_5m_input_tokens: int = 0
 
     @classmethod
     def from_api(cls, usage: dict, model: str | None) -> "Token_usage":
         """The counts of an API reply's or an audit record's "usage", used on
-        `model`; a missing or null count is 0, and any other key is dropped."""
-        return cls(model=model, **{k: usage.get(k) or 0 for k in TOKEN_USAGE_KEYS})
+        `model`, as usage_counts() reads them."""
+        return cls(model=model, **usage_counts(usage))
 
     @property
     def cost_usd(self) -> float:
-        """API-equivalent $ at the model's price_for(): in + out + cache read
-        (0.1x) + cache write (1.25x)."""
-        p_in, p_out = price_for(self.model)
+        """API-equivalent $ at the model's price_for(): input + output + cache
+        reads at the model's cache-hit price + cache writes at
+        CACHE_WRITE_5M_FACTOR or CACHE_WRITE_1H_FACTOR times the input price."""
+        p_in, p_out, p_cache_read = price_for(self.model)
+        writes_5m = min(self.cache_creation_5m_input_tokens, self.cache_creation_input_tokens)
+        writes_1h = self.cache_creation_input_tokens - writes_5m
         return (
             self.input_tokens * p_in
             + self.output_tokens * p_out
-            + self.cache_read_input_tokens * p_in * 0.1
-            + self.cache_creation_input_tokens * p_in * 1.25
+            + self.cache_read_input_tokens * p_cache_read
+            + writes_5m * p_in * CACHE_WRITE_5M_FACTOR
+            + writes_1h * p_in * CACHE_WRITE_1H_FACTOR
         ) / 1_000_000
 
 
 TOKEN_USAGE_KEYS = tuple(f.name for f in fields(Token_usage) if f.name != "model")
+
+
+def usage_counts(usage: dict) -> dict[str, int]:
+    """TOKEN_USAGE_KEYS' counts in an API reply's or an audit record's "usage";
+    a missing or null count is 0, and any other key is dropped. The 5-minute
+    cache writes come from the reply's "cache_creation" object when the usage
+    does not have them as an audit record's flat key."""
+    counts = {k: usage.get(k) or 0 for k in TOKEN_USAGE_KEYS}
+    nested = usage.get("cache_creation")
+    if not counts["cache_creation_5m_input_tokens"] and isinstance(nested, dict):
+        counts["cache_creation_5m_input_tokens"] = nested.get("ephemeral_5m_input_tokens") or 0
+    return counts
 
 
 @dataclass(slots=True)
@@ -183,15 +204,27 @@ class Owner_config:
     initial_consumption_record: Consumption_record | None = None
 
 
-# API list prices per MTok (input, output), matched by substring of the model id.
-# Cost columns are *API-equivalent* dollars: what this usage would cost pay-per-token.
+# API list prices per MTok [input, output] or [input, output, cache hit], by a
+# substring of the model id: the first pattern the id contains wins, so a
+# version's pattern comes before its family's. A cache hit left out costs
+# DEFAULT_CACHE_READ_FACTOR times the input price. Cost columns are
+# *API-equivalent* dollars: what this usage would cost pay-per-token.
 # config.json5's "prices_per_mtok" replaces this table as a whole.
 DEFAULT_PRICES = {
+    "fable-5-2": [8.0, 40.0, 0.20], "mythos-5-2": [8.0, 40.0, 0.20],
+    "fable-5-1": [10.0, 50.0, 0.25], "mythos-5-1": [10.0, 50.0, 0.25],
     "fable": [10.0, 50.0], "mythos": [10.0, 50.0],
+    "opus-5-5": [4.0, 20.0, 0.20],
     "opus": [5.0, 25.0],
+    "sonnet-5-5": [2.0, 10.0, 0.10],
+    "sonnet-5": [2.0, 10.0],
     "sonnet": [3.0, 15.0],
+    "haiku-5-5": [0.10, 0.50],  # prompts up to 100k tokens; the dearer longer ones are not told apart
     "haiku": [1.0, 5.0],
 }
+DEFAULT_CACHE_READ_FACTOR = 0.1  # the API's cache-hit price on most models, times input
+CACHE_WRITE_5M_FACTOR = 1.25  # a 5-minute cache write, times input
+CACHE_WRITE_1H_FACTOR = 2.0  # a 1-hour cache write, times input
 
 
 @dataclass(slots=True)
@@ -646,17 +679,17 @@ def usage_from_sse(text: str, sink: dict) -> None:
                 continue
             usage = obj.get("usage") or obj.get("message", {}).get("usage")
             if usage:
-                for k in TOKEN_USAGE_KEYS:
-                    if usage.get(k):
-                        sink[k] = max(sink.get(k, 0), usage[k])
+                for k, v in usage_counts(usage).items():
+                    if v:
+                        sink[k] = max(sink.get(k, 0), v)
 
 
 def summarize_usage(usage: dict | None) -> dict | None:
-    """A reply's "usage" as an audit record stores it: Token_usage's keys, a
+    """A reply's "usage" as an audit record stores it: usage_counts(), a
     missing count 0. None when the reply had none."""
     if not usage:
         return None
-    return {k: usage.get(k) or 0 for k in TOKEN_USAGE_KEYS}
+    return usage_counts(usage)
 
 
 # Audit-record key -> the unified rate-limit header it copies (as the header's
@@ -793,11 +826,13 @@ DEFAULT_PRICE = [5.0, 25.0]  # a model matching no pattern
 ALERT_CFG = CFG.alerts
 
 
-def price_for(model: str | None) -> list[float]:
-    for pat, p in PRICES.items():
-        if model and pat in model:
-            return p
-    return DEFAULT_PRICE
+def price_for(model: str | None) -> tuple[float, float, float]:
+    """`model`'s $ per MTok (input, output, cache hit): the first PRICES pattern
+    its id contains, else DEFAULT_PRICE; a price list without a cache hit gets
+    DEFAULT_CACHE_READ_FACTOR times its input."""
+    price = next((p for pat, p in PRICES.items() if model and pat in model), DEFAULT_PRICE)
+    p_in, p_out = price[0], price[1]
+    return p_in, p_out, price[2] if len(price) > 2 else p_in * DEFAULT_CACHE_READ_FACTOR
 
 
 @dataclass(slots=True)

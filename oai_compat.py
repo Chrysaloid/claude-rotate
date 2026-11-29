@@ -111,7 +111,7 @@ class SseToOai:
 
     def _absorb_usage(self, u: dict | None) -> None:
         for k, v in (u or {}).items():
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float, dict)):  # dict: "cache_creation"'s 5m/1h split
                 self.usage[k] = v
 
     def feed(self, text: str) -> str:

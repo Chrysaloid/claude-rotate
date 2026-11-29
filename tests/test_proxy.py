@@ -189,7 +189,8 @@ recs = audit_recs()
 check("SSE usage captured to audit",
       recs and recs[-1]["usage"] == {"input_tokens": 11, "output_tokens": 33,
                                      "cache_read_input_tokens": 0,
-                                     "cache_creation_input_tokens": 0})
+                                     "cache_creation_input_tokens": 0,
+                                     "cache_creation_5m_input_tokens": 0})
 check("SSE audit records the 7d utilization too", recs[-1]["util_7d"] == "0.2")
 
 # --- 4. quota 429 → rotate → transparent retry -------------------------------

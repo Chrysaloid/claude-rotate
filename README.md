@@ -362,8 +362,8 @@ rate-limit headers:
   (`initial_consumption_record`); next to the cost-equivalent column, the same
   as a share of a month of Pro plans in zł.
 - **Consumption (24h)** — by device / model / account, with a *cost-equivalent*
-  column: what the usage would cost at API list prices (incl. cache read 0.1× /
-  write 1.25×) — i.e. what the subscriptions are saving you.
+  column: what the usage would cost at API list prices (cache reads and 5-minute
+  / 1-hour cache writes included) — i.e. what the subscriptions are saving you.
 
 JSON endpoints: `/rotate/status` (accounts + switch events) and
 `/rotate/stats` (rollups + alerts), same `?key=` or `Authorization: Bearer`
@@ -476,13 +476,13 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `switch_margin` | hysteresis: a threshold switch needs a candidate this much better (default 0.05) |
 | `consume_first_margin_s` | proactive switch only if the candidate's weekly reset is this much sooner (default 3600) |
 | `hold_max_s` | when *every* account is spent, hold the request open up to this long waiting for a window reset instead of returning 429 (default 0 = off) |
-| `prices_per_mtok` | substring-matched `[input, output]` $ per MTok for the cost columns |
+| `prices_per_mtok` | `[input, output]` or `[input, output, cache hit]` $ per MTok for the cost columns, by substring of the model id; the first pattern the id contains wins, so put a version (`opus-5-5`) before its family (`opus`). A missing cache-hit price, and the 5-minute and 1-hour cache writes (a write not reported as 5-minute is a 1-hour one), are factors of the input price: `DEFAULT_CACHE_READ_FACTOR`, `CACHE_WRITE_5M_FACTOR` and `CACHE_WRITE_1H_FACTOR` in `rotator.py` |
 | `alerts` | `device_tokens_per_hour`, `expensive_model_patterns`, `util_warn` (each optional) |
 | `codex` | the Codex CLI's `bin`, `model`, `reasoning_effort`, `timeout_s`, `concurrency` |
 | `owners{}` | `name → {devices, last_payment_date, initial_consumption_record}` for the panel's consumption by owner; a device belongs to one owner |
 | `owners.<name>.devices` | the owner's device names, old ones included (an audit record keeps the name it was made under) |
 | `owners.<name>.last_payment_date` | ISO 8601 date (or date and time); only usage from then on is counted; left out = all of it |
-| `owners.<name>.initial_consumption_record` | `{usage: {model → {requests, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}}, date}`: usage the audit log does not hold, up to `date`; it replaces the owner's audit records before `date` and counts while `date` is at or after `last_payment_date` |
+| `owners.<name>.initial_consumption_record` | `{usage: {model → {requests, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_creation_5m_input_tokens}}, date}` (each count optional; cache writes not counted as 5-minute ones are priced as 1-hour ones): usage the audit log does not hold, up to `date`; it replaces the owner's audit records before `date` and counts while `date` is at or after `last_payment_date` |
 | `default_owner` | owns every device that no owner lists |
 | `weekly_usd_limit`, `pro_plan_pln` | the owners' Pro equiv column: `$ equiv / (52/12 × weekly_usd_limit) × pro_plan_pln` |
 
