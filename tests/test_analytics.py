@@ -48,11 +48,16 @@ check("unknown model → default", R.price_for("weird-model-9") == R.DEFAULT_PRI
 check("None model → default", R.price_for(None) == R.DEFAULT_PRICE)
 
 # --- api_cost: in + out + cache read 0.1x + cache write 1.25x ---
-u = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
-     "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 1_000_000}
+u = R.Token_usage(input_tokens=1_000_000, output_tokens=1_000_000,
+                  cache_read_input_tokens=1_000_000, cache_creation_input_tokens=1_000_000)
 # opus: 5 + 25 + 0.5 + 6.25
 check("api_cost math (opus)", abs(R.api_cost("claude-opus-5", u) - 36.75) < 1e-9)
-check("api_cost empty usage is 0", R.api_cost("claude-opus-5", {}) == 0.0)
+check("api_cost empty usage is 0", R.api_cost("claude-opus-5", R.Token_usage()) == 0.0)
+
+# --- Token_usage.from_api: missing or null counts are 0, other keys dropped ---
+check("from_api fills zeros and drops extras",
+      R.Token_usage.from_api({"input_tokens": 5, "cache_read_input_tokens": None, "service_tier": "x"})
+      == R.Token_usage(input_tokens=5))
 
 # --- aggregate_audit: rollups, window cut-off, alerts, roster ---
 tmp = Path(tempfile.mkdtemp())
