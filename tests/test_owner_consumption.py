@@ -75,6 +75,7 @@ R.CFG.owners = {
     "carol": R.Owner_config(devices=["carol-pc", "bob-pc"]),  # bob-pc is bob's already
 }
 R.CFG.default_owner = "dave"
+R.CFG.devices = {"alice-pc": "key-1", "bob-pc": "key-2", "dave-phone": "key-3"}
 R.CFG.weekly_usd_limit = 300.0
 R.CFG.pro_plan_pln = 89.99
 
@@ -103,6 +104,9 @@ check("pro_plan_pln = $ / (52/12 * weekly limit) * plan price",
       abs(owners["alice"]["pro_plan_pln"] - alice_cost / (52 / 12 * 300.0) * 89.99) < 1e-9)
 check("stats carry the plan price for the column title", agg["pro_plan_pln"] == 89.99)
 check("24h tables still only the last day", agg["by_device"]["alice-pc"]["requests"] == 1)
+check("device roster names each device's owner, default owner included",
+      {name: d["owner"] for name, d in agg["devices"].items()}
+      == {"alice-pc": "alice", "bob-pc": "bob", "dave-phone": "dave"})
 
 # --- the cache: appended records add up; a rewritten log starts over ---
 with R.AUDIT_PATH.open("a") as f:
