@@ -24,12 +24,25 @@
     // "acct-3": {"switch_threshold": 0.95, "switch_threshold_7d": 0.9},
   },
 
-  prices_per_mtok: {              // the cost columns: API list $ per million tokens [input, output], by substring of the model id
-    fable: [10.0, 50.0],          // (cache reads cost 0.1x input, cache writes 1.25x input)
-    mythos: [10.0, 50.0],         // this table replaces the default one as a whole
+  // The cost columns: API list $ per million tokens [input, output] or [input, output, cache hit], by substring of
+  // the model id. The first pattern the id contains wins, so a version comes before its family. A missing cache-hit
+  // price, and 5-minute and 1-hour cache writes, are factors of the input price (rotator.py's DEFAULT_CACHE_READ_FACTOR,
+  // CACHE_WRITE_5M_FACTOR, CACHE_WRITE_1H_FACTOR); a cache write not reported as 5-minute is priced as a 1-hour one.
+  // This table replaces the default one as a whole; a model matching no pattern gets rotator.py's DEFAULT_PRICE.
+  prices_per_mtok: {
+    "fable-5-2": [8.0, 40.0, 0.20],
+    "mythos-5-2": [8.0, 40.0, 0.20],
+    "fable-5-1": [10.0, 50.0, 0.25],
+    "mythos-5-1": [10.0, 50.0, 0.25],
+    fable: [10.0, 50.0],
+    mythos: [10.0, 50.0],
+    "opus-5-5": [4.0, 20.0, 0.20],
     opus: [5.0, 25.0],
+    "sonnet-5-5": [2.0, 10.0, 0.10],
+    "sonnet-5": [2.0, 10.0],
     sonnet: [3.0, 15.0],
-    haiku: [1.0, 5.0],            // a model matching no pattern costs [5.0, 25.0]
+    "haiku-5-5": [0.10, 0.50],    // prompts up to 100k tokens; the dearer longer ones are not told apart
+    haiku: [1.0, 5.0],
   },
 
   alerts: {                       // the panel's alerts; a key left out keeps its default
@@ -48,7 +61,8 @@
     //   last_payment_date: "2026-11-01",
     //   initial_consumption_record: {
     //     usage: {"claude-opus-5": {requests: 10, input_tokens: 100, output_tokens: 5000,
-    //                               cache_read_input_tokens: 90000, cache_creation_input_tokens: 20000}},
+    //                               cache_read_input_tokens: 90000, cache_creation_input_tokens: 20000,
+    //                               cache_creation_5m_input_tokens: 0}},  // optional: the rest are 1-hour writes
     //     date: "2026-11-05T12:00:00+01:00",
     //   },
     // },

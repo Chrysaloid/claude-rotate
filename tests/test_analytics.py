@@ -34,24 +34,47 @@ R.usage_from_sse(sse, sink)
 check("sse captures input_tokens", sink.get("input_tokens") == 10)
 check("sse max-accumulates output_tokens", sink.get("output_tokens") == 42)
 check("sse captures cache reads", sink.get("cache_read_input_tokens") == 200)
+sink = {}
+R.usage_from_sse('data: {"message": {"usage": {"cache_creation_input_tokens": 30, "cache_creation": '
+                 '{"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}}}}\n', sink)
+check("sse captures the 5-minute cache writes", sink.get("cache_creation_5m_input_tokens") == 10)
 
 # --- summarize_usage ---
 check("summarize None → None", R.summarize_usage(None) is None)
 check("summarize fills zeros", R.summarize_usage({"input_tokens": 5}) == {
     "input_tokens": 5, "output_tokens": 0,
-    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0})
+    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+    "cache_creation_5m_input_tokens": 0})
+check("summarize flattens cache_creation's 5-minute writes",
+      R.summarize_usage({"cache_creation_input_tokens": 7,
+                         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}})
+      == {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+          "cache_creation_input_tokens": 7, "cache_creation_5m_input_tokens": 3})
 
-# --- price_for: substring match + default ---
-check("opus priced", R.price_for("claude-opus-5") == [5.0, 25.0])
-check("fable priced", R.price_for("claude-fable-5") == [10.0, 50.0])
-check("unknown model → default", R.price_for("weird-model-9") == R.DEFAULT_PRICE)
-check("None model → default", R.price_for(None) == R.DEFAULT_PRICE)
+# --- price_for: first substring match, cache-hit price, default ---
+check("opus priced, cache hit 0.1x", R.price_for("claude-opus-5") == (5.0, 25.0, 0.5))
+check("a version before its family", R.price_for("claude-opus-5-5") == (4.0, 20.0, 0.2))
+check("sonnet 5.5 before sonnet 5", R.price_for("claude-sonnet-5-5") == (2.0, 10.0, 0.1)
+      and R.price_for("claude-sonnet-5") == (2.0, 10.0, 0.2))
+p_in, p_out, p_hit = R.price_for("claude-sonnet-4-5-20250929")
+check("older sonnet at the family price", (p_in, p_out) == (3.0, 15.0) and abs(p_hit - 0.3) < 1e-12)
+check("fable priced", R.price_for("claude-fable-5") == (10.0, 50.0, 1.0)
+      and R.price_for("claude-fable-5-2") == (8.0, 40.0, 0.2))
+check("unknown model → default", R.price_for("weird-model-9")[:2] == tuple(R.DEFAULT_PRICE))
+check("None model → default", R.price_for(None)[:2] == tuple(R.DEFAULT_PRICE))
 
-# --- Token_usage.cost_usd: in + out + cache read 0.1x + cache write 1.25x ---
+# --- Token_usage.cost_usd: in + out + cache hit + cache write 1.25x (5m) / 2x (1h) ---
 u = R.Token_usage(model="claude-opus-5", input_tokens=1_000_000, output_tokens=1_000_000,
                   cache_read_input_tokens=1_000_000, cache_creation_input_tokens=1_000_000)
-# opus: 5 + 25 + 0.5 + 6.25
-check("cost_usd math (opus)", abs(u.cost_usd - 36.75) < 1e-9)
+# opus: 5 + 25 + 0.5 + 10 (writes not reported as 5-minute are 1-hour ones)
+check("cost_usd math (opus)", abs(u.cost_usd - 40.5) < 1e-9)
+u.cache_creation_5m_input_tokens = 400_000
+# 5 + 25 + 0.5 + 0.4 * 6.25 + 0.6 * 10
+check("cost_usd splits 5-minute and 1-hour writes", abs(u.cost_usd - 39.0) < 1e-9)
+u.cache_creation_5m_input_tokens = 5_000_000
+check("cost_usd caps the 5-minute writes at all writes", abs(u.cost_usd - 36.75) < 1e-9)
+u = R.Token_usage(model="claude-opus-5-5", cache_read_input_tokens=1_000_000)
+check("cost_usd at the model's own cache-hit price", abs(u.cost_usd - 0.2) < 1e-9)
 check("cost_usd of empty usage is 0", R.Token_usage(model="claude-opus-5").cost_usd == 0.0)
 check("cost_usd without a model at the default price",
       abs(R.Token_usage(input_tokens=1_000_000).cost_usd - R.DEFAULT_PRICE[0]) < 1e-9)
@@ -61,6 +84,8 @@ check("from_api fills zeros and drops extras",
       R.Token_usage.from_api({"input_tokens": 5, "cache_read_input_tokens": None, "service_tier": "x"},
                              "claude-opus-5")
       == R.Token_usage(model="claude-opus-5", input_tokens=5))
+check("from_api reads an audit record's flat 5-minute count",
+      R.Token_usage.from_api({"cache_creation_5m_input_tokens": 4}, None).cache_creation_5m_input_tokens == 4)
 check("summarize_usage leaves the model out", "model" not in R.summarize_usage({"input_tokens": 5}))
 
 # --- aggregate_audit: rollups, window cut-off, alerts, roster ---
