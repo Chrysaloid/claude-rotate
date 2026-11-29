@@ -127,21 +127,35 @@ class Codex_config:
 
 @dataclass(slots=True)
 class Token_usage:
-    """The tokens of a reply's "usage", under the API's own key names - the
-    keys summarize_usage() writes into an audit record."""
+    """The tokens one model used, the counts under the API's own key names -
+    TOKEN_USAGE_KEYS, the keys summarize_usage() writes into an audit record -
+    and their API-equivalent cost."""
+    model: str | None = None  # prices the tokens; no key of the API's "usage"
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
 
     @classmethod
-    def from_api(cls, usage: dict) -> "Token_usage":
-        """The counts of an API reply's or an audit record's "usage"; a missing
-        or null count is 0, and any other key is dropped."""
-        return cls(**{k: usage.get(k) or 0 for k in TOKEN_USAGE_KEYS})
+    def from_api(cls, usage: dict, model: str | None) -> "Token_usage":
+        """The counts of an API reply's or an audit record's "usage", used on
+        `model`; a missing or null count is 0, and any other key is dropped."""
+        return cls(model=model, **{k: usage.get(k) or 0 for k in TOKEN_USAGE_KEYS})
+
+    @property
+    def cost_usd(self) -> float:
+        """API-equivalent $ at the model's price_for(): in + out + cache read
+        (0.1x) + cache write (1.25x)."""
+        p_in, p_out = price_for(self.model)
+        return (
+            self.input_tokens * p_in
+            + self.output_tokens * p_out
+            + self.cache_read_input_tokens * p_in * 0.1
+            + self.cache_creation_input_tokens * p_in * 1.25
+        ) / 1_000_000
 
 
-TOKEN_USAGE_KEYS = tuple(f.name for f in fields(Token_usage))
+TOKEN_USAGE_KEYS = tuple(f.name for f in fields(Token_usage) if f.name != "model")
 
 
 @dataclass(slots=True)
@@ -155,7 +169,7 @@ class Consumption_record:
     """An owner's usage up to `date` that the audit log does not hold - made
     before the proxy, say, or in a log since pruned. It stands in for the
     owner's audit records before `date`, which are then not counted."""
-    usage: dict[str, Model_consumption]  # model id -> its tokens and requests
+    usage: dict[str, Model_consumption]  # model id -> its tokens and requests, the id as their model
     date: str  # ISO 8601; a date alone, or a time without an offset, is local time
 
 
@@ -236,7 +250,8 @@ def owner_from_json(name: str, data: dict | None) -> Owner_config:
         where_record = f"{where} initial_consumption_record"
         try:
             record = from_json(Consumption_record, record, where_record)
-            record.usage = {model: from_json(Model_consumption, counts, f"{where_record} usage {model!r}")
+            record.usage = {model: from_json(Model_consumption, {**counts, "model": model},
+                                             f"{where_record} usage {model!r}")
                             for model, counts in record.usage.items()}
         except (TypeError, AttributeError) as e:  # usage or date missing, or no JSON object
             print(f"warning: ignoring {where} initial_consumption_record ({e})", file=sys.stderr)
@@ -641,7 +656,7 @@ def summarize_usage(usage: dict | None) -> dict | None:
     missing count 0. None when the reply had none."""
     if not usage:
         return None
-    return asdict(Token_usage.from_api(usage))
+    return {k: usage.get(k) or 0 for k in TOKEN_USAGE_KEYS}
 
 
 # Audit-record key -> the unified rate-limit header it copies (as the header's
@@ -785,17 +800,6 @@ def price_for(model: str | None) -> list[float]:
     return DEFAULT_PRICE
 
 
-def api_cost(model: str | None, usage: Token_usage) -> float:
-    """API-equivalent $ for one request: in + out + cache read (0.1x) + cache write (1.25x)."""
-    p_in, p_out = price_for(model)
-    return (
-        usage.input_tokens * p_in
-        + usage.output_tokens * p_out
-        + usage.cache_read_input_tokens * p_in * 0.1
-        + usage.cache_creation_input_tokens * p_in * 1.25
-    ) / 1_000_000
-
-
 @dataclass(slots=True)
 class Usage_bucket:
     """The requests, tokens and API-equivalent $ of a group of audit records -
@@ -807,14 +811,14 @@ class Usage_bucket:
     cache_write: int = 0
     cost_usd: float = 0.0
 
-    def add(self, usage: Token_usage, cost: float, requests: int = 1) -> None:
-        """Add `requests` requests with `usage` and their cost."""
+    def add(self, usage: Token_usage, requests: int = 1) -> None:
+        """Add `requests` requests with `usage` and its cost."""
         self.requests += requests
         self.input_tokens += usage.input_tokens
         self.output_tokens += usage.output_tokens
         self.cache_read += usage.cache_read_input_tokens
         self.cache_write += usage.cache_creation_input_tokens
-        self.cost_usd += cost
+        self.cost_usd += usage.cost_usd
 
 
 @dataclass(slots=True)
@@ -824,12 +828,12 @@ class Owner_bucket(Usage_bucket):
     since: str | None = None  # their last_payment_date
 
 
-def bump(buckets: dict[str, Usage_bucket], key: str, usage: Token_usage, cost: float) -> None:
+def bump(buckets: dict[str, Usage_bucket], key: str, usage: Token_usage) -> None:
     """Add one request with `usage` and its cost to buckets[key], made when missing."""
     bucket = buckets.get(key)
     if bucket is None:
         bucket = buckets[key] = Usage_bucket()
-    bucket.add(usage, cost)
+    bucket.add(usage)
 
 
 # Consumption by owner: config.json5's "owners" give each device an owner, and
@@ -920,10 +924,9 @@ class Audit_record:
     """What the panel's stats read of an audit.jsonl line."""
     ts: float  # epoch seconds, from the line's "ts"
     device: str = "?"
-    model: str | None = None
     account: str | None = None
-    usage: Token_usage = field(default_factory=Token_usage)  # all 0 when the reply had none
-    cost_usd: float = 0.0  # api_cost() of model and usage
+    # The line's "usage" and "model"; all counts 0 when the reply had none.
+    usage: Token_usage = field(default_factory=Token_usage)
 
     @classmethod
     def from_line(cls, line: bytes) -> "Audit_record | None":
@@ -934,12 +937,10 @@ class Audit_record:
         try:
             data = json.loads(line)
             ts = dt.datetime.strptime(data.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
-            usage = Token_usage.from_api(data.get("usage") or {})
+            usage = Token_usage.from_api(data.get("usage") or {}, data.get("model"))
         except (json.JSONDecodeError, ValueError, AttributeError, TypeError):
             return None
-        model = data.get("model")
-        return cls(ts=ts, device=data.get("device", "?"), model=model, account=data.get("account"),
-                   usage=usage, cost_usd=api_cost(model, usage))
+        return cls(ts=ts, device=data.get("device", "?"), account=data.get("account"), usage=usage)
 
 
 def _tail_audit() -> None:
@@ -977,7 +978,7 @@ def _tail_audit() -> None:
                 continue
             owner = owner_of(rec.device, owners)
             if rec.ts >= windows.get(owner, Owner_window()).since:
-                bump(cache.owners, owner, rec.usage, rec.cost_usd)
+                bump(cache.owners, owner, rec.usage)
             latest = cache.last_seen.get(rec.device)
             if latest is None or rec.ts >= latest.ts:
                 cache.last_seen[rec.device] = rec
@@ -999,8 +1000,8 @@ def aggregate_owners() -> dict[str, Owner_bucket]:
         logged = _AUDIT_CACHE.owners.get(name) or Usage_bucket()
         bucket = by_owner[name] = Owner_bucket(**asdict(logged), since=owner.last_payment_date)
         if windows.get(name, Owner_window()).initial_record_counts:
-            for model, consumption in owner.initial_consumption_record.usage.items():
-                bucket.add(consumption, api_cost(model, consumption), consumption.requests)
+            for consumption in owner.initial_consumption_record.usage.values():
+                bucket.add(consumption, consumption.requests)
         bucket.pro_plan_pln = pro_plan_equivalent(bucket.cost_usd)
     return by_owner
 
@@ -1025,14 +1026,14 @@ def aggregate_audit() -> dict:
         records.popleft()
     for rec in records:
         dev = rec.device
-        bump(by_device, dev, rec.usage, rec.cost_usd)
-        bump(by_model, rec.model or "?", rec.usage, rec.cost_usd)
-        bump(by_account, rec.account or "?", rec.usage, rec.cost_usd)
+        bump(by_device, dev, rec.usage)
+        bump(by_model, rec.usage.model or "?", rec.usage)
+        bump(by_account, rec.account or "?", rec.usage)
         if rec.ts >= hour_ago:
             total = rec.usage.input_tokens + rec.usage.output_tokens + rec.usage.cache_creation_input_tokens
             device_hour_tokens[dev] = device_hour_tokens.get(dev, 0) + total
             device_hour_reqs[dev] = device_hour_reqs.get(dev, 0) + 1
-            model = rec.model or ""
+            model = rec.usage.model or ""
             if any(p in model for p in ALERT_CFG.expensive_model_patterns):
                 key = f"{dev} / {model}"
                 expensive_hour[key] = expensive_hour.get(key, 0) + 1
@@ -1060,7 +1061,7 @@ def aggregate_audit() -> dict:
             "owner": owner_of(name, owners),
             "online": bool(latest and now - latest.ts < 600),
             "last_seen_min": round((now - latest.ts) / 60) if latest else None,
-            "last_model": latest.model if latest else None,
+            "last_model": latest.usage.model if latest else None,
             "last_account": latest.account if latest else None,
             "req_1h": device_hour_reqs.get(name, 0),
             "tokens_1h": device_hour_tokens.get(name, 0),

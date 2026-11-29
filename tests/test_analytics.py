@@ -47,17 +47,21 @@ check("fable priced", R.price_for("claude-fable-5") == [10.0, 50.0])
 check("unknown model → default", R.price_for("weird-model-9") == R.DEFAULT_PRICE)
 check("None model → default", R.price_for(None) == R.DEFAULT_PRICE)
 
-# --- api_cost: in + out + cache read 0.1x + cache write 1.25x ---
-u = R.Token_usage(input_tokens=1_000_000, output_tokens=1_000_000,
+# --- Token_usage.cost_usd: in + out + cache read 0.1x + cache write 1.25x ---
+u = R.Token_usage(model="claude-opus-5", input_tokens=1_000_000, output_tokens=1_000_000,
                   cache_read_input_tokens=1_000_000, cache_creation_input_tokens=1_000_000)
 # opus: 5 + 25 + 0.5 + 6.25
-check("api_cost math (opus)", abs(R.api_cost("claude-opus-5", u) - 36.75) < 1e-9)
-check("api_cost empty usage is 0", R.api_cost("claude-opus-5", R.Token_usage()) == 0.0)
+check("cost_usd math (opus)", abs(u.cost_usd - 36.75) < 1e-9)
+check("cost_usd of empty usage is 0", R.Token_usage(model="claude-opus-5").cost_usd == 0.0)
+check("cost_usd without a model at the default price",
+      abs(R.Token_usage(input_tokens=1_000_000).cost_usd - R.DEFAULT_PRICE[0]) < 1e-9)
 
 # --- Token_usage.from_api: missing or null counts are 0, other keys dropped ---
 check("from_api fills zeros and drops extras",
-      R.Token_usage.from_api({"input_tokens": 5, "cache_read_input_tokens": None, "service_tier": "x"})
-      == R.Token_usage(input_tokens=5))
+      R.Token_usage.from_api({"input_tokens": 5, "cache_read_input_tokens": None, "service_tier": "x"},
+                             "claude-opus-5")
+      == R.Token_usage(model="claude-opus-5", input_tokens=5))
+check("summarize_usage leaves the model out", "model" not in R.summarize_usage({"input_tokens": 5}))
 
 # --- aggregate_audit: rollups, window cut-off, alerts, roster ---
 tmp = Path(tempfile.mkdtemp())
