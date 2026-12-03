@@ -309,4 +309,32 @@ check("panel page and assets sent with no-cache",
 check("panel assets whitelisted", call(path="/rotate/panel/panel.html", key=None,
                                        method="GET").status_code == 404)
 
+# --- 9. pin endpoints --------------------------------------------------------
+fresh_state("a", {"a": R.Account(util_5h=0.2), "b": R.Account(util_5h=0.1)})
+check("pin needs auth", call(path="/rotate/pin?account=b", key="nope").status_code == 401)
+check("pin of an unknown account → 404", call(path="/rotate/pin?account=zz").status_code == 404)
+r = call(path="/rotate/pin?account=b")
+check("pin switches at once", r.status_code == 200 and r.json()["previous_account"] == "a"
+      and R.STATE.active_account == "b" and R.STATE.pinned_account == "b")
+check("pin recorded as a switch naming the device",
+      R.STATE.events[-1].type == "switch" and R.STATE.events[-1].reason == "pinned by laptop")
+check("status shows the pin", call(path="/rotate/status", method="GET").json()["pinned_account"] == "b")
+calls = []
+use_upstream(quota_handler)  # tok-b answers 200
+r = call()
+check("requests ride the pinned account", r.status_code == 200 and calls == ["Bearer tok-b"])
+R.STATE.accounts["a"].util_5h = 0.9
+check("an unusable account cannot be pinned → 409",
+      call(path="/rotate/pin?account=a").status_code == 409 and R.STATE.pinned_account == "b")
+r = call(path="/rotate/pin", method="DELETE")
+check("release", r.status_code == 200 and r.json()["released"] == "b"
+      and R.STATE.pinned_account is None and R.STATE.active_account == "b")
+check("release with no pin is no error",
+      call(path="/rotate/pin", method="DELETE").json()["released"] is None)
+R.PIN_DEVICES = ["phone"]
+check("a device outside pin_devices → 403",
+      call(path="/rotate/pin?account=a").status_code == 403
+      and call(path="/rotate/pin", method="DELETE").status_code == 403)
+R.PIN_DEVICES = None
+
 print(f"\nall {PASS} checks passed")

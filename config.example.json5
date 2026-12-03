@@ -14,6 +14,7 @@
   switch_margin: 0.05,            // hysteresis: a threshold switch needs a candidate this much less utilized
   consume_first_margin_s: 3600,   // consume-first switches proactively only to a weekly reset at least this much sooner
   hold_max_s: 0,                  // when every account is spent, hold a request up to this long for a reset; 0 = return 429
+  pin_devices: null,              // device names that may pin an account (POST/DELETE /rotate/pin); null = every device
 
   // Per-account options, by the account's name in confidential.json (Claude and Codex accounts alike):
   //   "priority": lower = preferred tier (default 100); "disabled": true benches the account;

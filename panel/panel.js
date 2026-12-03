@@ -39,7 +39,8 @@ async function refresh() {
 		const u = a.effective_util_5h||0, w = a.effective_util_7d||0;
 		// The account's own thresholds (account_options), else the global ones.
 		const t5 = a.switch_threshold ?? st.switch_threshold, t7 = a.switch_threshold_7d ?? st.switch_threshold_7d;
-		const act = name === st.active_account ? ' <span class="active">● active</span>' : "";
+		const act = name === st.active_account ? ' <span class="active">● active</span>' +
+			(name === st.pinned_account ? ' <span class="muted">(pinned)</span>' : "") : "";
 		const tags = (a.disabled ? ' <span class="alert-warn">(disabled)</span>' : "") +
 			(a.priority !== 100 ? ` <span class="muted">prio ${a.priority}</span>` : "") +
 			(t5 !== st.switch_threshold || t7 !== st.switch_threshold_7d ?

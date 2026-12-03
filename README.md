@@ -367,7 +367,8 @@ rate-limit headers:
 
 JSON endpoints: `/rotate/status` (accounts + switch events) and
 `/rotate/stats` (rollups + alerts), same `?key=` or `Authorization: Bearer`
-auth. Audit trail: `logs/audit.jsonl`, one JSON record per request; a request
+auth; `/rotate/pin` (POST / DELETE) pins an account (see
+[Pin an account](#pin-an-account)). Audit trail: `logs/audit.jsonl`, one JSON record per request; a request
 from Claude Code also records its `X-Claude-Code-Session-Id` as `session_id`, so
 a record can be matched to the transcript (`~/.claude/projects/.../<session
 id>.jsonl`) it belongs to. Each record of a proxied request carries the
@@ -476,6 +477,7 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `switch_margin` | hysteresis: a threshold switch needs a candidate this much better (default 0.05) |
 | `consume_first_margin_s` | proactive switch only if the candidate's weekly reset is this much sooner (default 3600) |
 | `hold_max_s` | when *every* account is spent, hold the request open up to this long waiting for a window reset instead of returning 429 (default 0 = off) |
+| `pin_devices` | device names that may pin an account through `/rotate/pin` (see [Pin an account](#pin-an-account)); left out or `null` = every device |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cache hit]` $ per MTok for the cost columns, by substring of the model id; the first pattern the id contains wins, so put a version (`opus-5-5`) before its family (`opus`). A missing cache-hit price, and the 5-minute and 1-hour cache writes (a write not reported as 5-minute is a 1-hour one), are factors of the input price: `DEFAULT_CACHE_READ_FACTOR`, `CACHE_WRITE_5M_FACTOR` and `CACHE_WRITE_1H_FACTOR` in `rotator.py` |
 | `long_prompt_prices_per_mtok` | `pattern → {over_tokens, price}`: a request whose prompt (input + cache reads + cache writes) is over `over_tokens` costs `price` (like a `prices_per_mtok` entry) instead; matched like `prices_per_mtok`. An `initial_consumption_record` sums many requests, so it never gets these prices |
 | `alerts` | `device_tokens_per_hour`, `expensive_model_patterns`, `util_warn` (each optional) |
@@ -561,6 +563,25 @@ The panel tags an account whose thresholds differ from the global ones.
 Combine with `strategy` for the remaining temperament choice: `consume-first`
 (spend perishable weekly quota first) or `least-used` (spread evenly).
 
+### Pin an account
+
+To move every device to one account right now, without a config edit or a
+restart, pin it:
+
+```sh
+curl -X POST   -H "X-Rotate-Device-Key: <device key>" "http://<server>:8484/rotate/pin?account=<name>"
+curl -X DELETE -H "X-Rotate-Device-Key: <device key>" "http://<server>:8484/rotate/pin"
+```
+
+The POST switches at once (a `switch` event, reason `pinned by <device>`) and
+keeps the account active: no threshold switch, consume-first jump or priority
+recovery leaves it. The pin ends on DELETE, or by itself once the account is no
+longer usable - spent, benched, or over one of its thresholds - with an
+`unpin` event; the normal rules then take over. An account that is not usable
+cannot be pinned (409). The pin is kept in `state.json`, so it survives a
+restart; `/rotate/status` reports it as `pinned_account`, and the panel tags
+the account. `pin_devices` limits who may pin.
+
 **Design note — why no rules YAML:** a rules engine (per-model routes,
 time-of-day windows, per-device pinning) would add a parser, a second config
 file, and an ordering semantics to a one-file tool, and every use case we've
@@ -605,7 +626,9 @@ soonest 5h window reset. Check `recent_events` in `/rotate/status` for a
 **"Why did it switch accounts?"** Every switch is an event in
 `/rotate/status` → `recent_events` (and the panel's *Recent switches*), with a
 reason: `quota_exhausted`, `utilization>=<threshold>`, `consume_first`,
-`priority_recovery`, or `account_disabled`. If you saw a 429 upstream but *no*
+`priority_recovery`, `account_disabled`, or `pinned by <device>`; a pin's end is
+an `unpin` event (`released by <device>`, `quota_exhausted`,
+`account_disabled`, `over_threshold`). If you saw a 429 upstream but *no*
 switch, it was a per-minute burst — the proxy paced the same account on
 purpose (see [Rotation policy](#rotation-policy)).
 

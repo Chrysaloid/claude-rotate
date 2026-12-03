@@ -288,4 +288,42 @@ R.ACCOUNTS["a"].switch_threshold = 0.9
 R.STATE.accounts["a"].util_5h = 0.85
 check("a higher own threshold keeps an account usable past the global one", R.usable("a"))
 
+# 15. a pin holds off every voluntary switch, and ends once its account is not usable
+R.ACCOUNTS = {"a": acct("a", priority=200), "b": acct("b"), "c": acct("c")}
+fresh_state("a")
+R.STATE.pinned_account = "a"
+R.STATE.accounts = {
+    "a": R.Account(util_5h=0.2, util_7d=0.1, reset_7d=now + 500000),
+    "b": R.Account(util_5h=0.1, util_7d=0.1, reset_7d=now + 100000),
+    "c": R.Account(util_5h=0.1, util_7d=0.1, reset_7d=now + 300000),
+}
+v = run(R.note_response("a", headers(u5=0.2, u7=0.1), 200))
+check("pin holds off priority recovery and consume-first",
+      v is None and R.STATE.active_account == "a" and R.STATE.pinned_account == "a")
+v = run(R.note_response("a", headers(u5=0.85, u7=0.1), 200))
+check("pin ends when its account crosses a threshold", R.STATE.pinned_account is None
+      and R.STATE.events[-2].type == "unpin" and R.STATE.events[-2].reason == "over_threshold")
+check("then the normal rules switch", v == "switched" and R.STATE.active_account == "b")
+fresh_state("a")
+R.STATE.pinned_account = "a"
+R.STATE.last_switch_ts = time.time()
+R.STATE.accounts = {"a": R.Account(util_5h=0.5), "b": R.Account(util_5h=0.1), "c": R.Account(util_5h=0.1)}
+v = run(R.note_response("a", headers(u5=1.0, status="rejected"), 429))
+check("quota hit ends the pin and switches at once", v == "switched" and R.STATE.pinned_account is None
+      and R.STATE.events[-2].reason == "quota_exhausted" and R.STATE.active_account != "a")
+fresh_state("a")
+R.STATE.pinned_account = "a"
+R.ACCOUNTS["a"].disabled = True
+v = run(R.note_response("a", headers(u5=0.1), 200))
+check("benching ends the pin", v == "switched" and R.STATE.pinned_account is None
+      and R.STATE.events[-2].reason == "account_disabled")
+R.ACCOUNTS["a"].disabled = False
+fresh_state("a")
+R.STATE.pinned_account = "b"  # e.g. a hand-edited state.json
+v = run(R.note_response("a", headers(u5=0.1), 200))
+check("a pin on another account is dropped", R.STATE.pinned_account is None
+      and R.STATE.events[0].reason == "not_active")
+check("pinned_account round-trips through state.json",
+      R.State.from_json({"active_account": "a", "pinned_account": "a"}).pinned_account == "a")
+
 print(f"\nall {PASS} checks passed")
