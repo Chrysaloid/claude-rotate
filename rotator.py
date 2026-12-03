@@ -25,6 +25,8 @@ Per request, the proxy:
 
 GET /rotate/status (device-key auth) returns live state for the admin page;
 GET /rotate/panel serves that page, whose HTML, CSS and JS live in panel/.
+POST /rotate/pin?account=<name> switches every device to that account now and
+pins it there; DELETE /rotate/pin releases the pin (pin_devices may do both).
 """
 
 import asyncio
@@ -287,6 +289,7 @@ class Config:
     switch_margin: float = 0.05
     consume_first_margin_s: float = 3600
     hold_max_s: float = 0  # 0 = return 429 when every account is spent
+    pin_devices: list[str] | None = None  # devices that may pin an account; None = every device
     prices_per_mtok: dict[str, list[float]] = field(default_factory=lambda: dict(DEFAULT_PRICES))
     long_prompt_prices_per_mtok: dict[str, Long_prompt_price] = field(
         default_factory=lambda: dict(DEFAULT_LONG_PROMPT_PRICES))
@@ -419,6 +422,7 @@ COOLDOWN_S = CFG.switch_cooldown_s
 SWITCH_MARGIN = CFG.switch_margin
 CF_MARGIN_S = CFG.consume_first_margin_s
 HOLD_MAX_S = CFG.hold_max_s
+PIN_DEVICES = CFG.pin_devices
 CODEX_ACCOUNTS = {a.name: a for a in CFG.codex_accounts}
 CODEX_CFG = CFG.codex
 # Each image is a `codex exec` process (~40s); cap how many run at once.
@@ -441,10 +445,10 @@ class Account:
 
 @dataclass(slots=True)
 class Event:
-    """One switch or hold, for /rotate/status. In JSON the two accounts are
-    "from" and "to" (`from` is a Python keyword)."""
+    """One switch, hold, pin or unpin, for /rotate/status. In JSON the two
+    accounts are "from" and "to" (`from` is a Python keyword)."""
     ts: str
-    type: str  # "switch" or "hold"
+    type: str  # "switch", "hold", "pin" (of the account already active) or "unpin"
     from_account: str
     to_account: str
     reason: str
@@ -470,6 +474,7 @@ class State:
     events: list[Event] = field(default_factory=list)  # newest last, the last 200 kept
     last_switch_ts: float = 0
     codex: dict[str, codex_image.Codex_account] = field(default_factory=dict)
+    pinned_account: str | None = None  # POST /rotate/pin's account, always the active one
 
     @classmethod
     def from_json(cls, data: dict) -> "State":
@@ -498,7 +503,13 @@ def load_state() -> State:
     if not STATE_PATH.exists():
         return State(active_account=CFG.accounts[0].name if CFG.accounts else None,
                      accounts={a.name: Account() for a in CFG.accounts})
-    return State.from_json(json.loads(STATE_PATH.read_text()))
+    state = State.from_json(json.loads(STATE_PATH.read_text()))
+    if state.pinned_account is not None and (state.pinned_account not in ACCOUNTS
+                                             or state.pinned_account != state.active_account):
+        print(f"warning: dropping the pin on {state.pinned_account!r}: not the active account "
+              "or no longer configured", file=sys.stderr)
+        state.pinned_account = None
+    return state
 
 
 STATE = load_state()
@@ -625,6 +636,32 @@ def pick_account() -> str:
     return min(pool, key=lambda n: (relief_ts(n, now), priority(n)))
 
 
+def record_event(type: str, from_account: str, to_account: str, reason: str,
+                 util: float | None = None) -> None:
+    """Append an event to STATE.events, keeping the last 200. Call under state_lock."""
+    STATE.events.append(Event(ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"), type=type,
+                              from_account=from_account, to_account=to_account,
+                              reason=reason, util=util))
+    STATE.events = STATE.events[-200:]
+
+
+def keep_pin(account: str, quota_hit: bool) -> bool:
+    """Whether the active `account` stays where a pin put it. A pin holds while
+    its account is usable; once the account is spent, benched or over a
+    threshold - or the pin names another account - the pin ends here, with an
+    "unpin" event, and the normal rules decide again. Call under state_lock."""
+    pinned = STATE.pinned_account
+    if pinned is None:
+        return False
+    if pinned == account and not quota_hit and usable(account):
+        return True
+    reason = ("not_active" if pinned != account else "quota_exhausted" if quota_hit
+              else "account_disabled" if disabled(account) else "over_threshold")
+    STATE.pinned_account = None
+    record_event("unpin", pinned, pinned, reason)
+    return False
+
+
 async def note_response(account: str, headers: httpx.Headers, status: int) -> str | None:
     """Update account state from unified rate-limit headers; maybe switch.
 
@@ -674,7 +711,8 @@ async def note_response(account: str, headers: httpx.Headers, status: int) -> st
             cooled = now - STATE.last_switch_ts >= COOLDOWN_S
             over = (utilization(account) >= threshold(account)
                     or util_7d(account) >= threshold_7d(account))
-            nxt = pick_account()
+            # A pinned account is left only once its pin ends (keep_pin).
+            nxt = account if keep_pin(account, quota_hit) else pick_account()
             reason = None
             if nxt != account:
                 if quota_hit:
@@ -702,14 +740,7 @@ async def note_response(account: str, headers: httpx.Headers, status: int) -> st
             if reason:
                 STATE.active_account = nxt
                 STATE.last_switch_ts = now
-                STATE.events.append(Event(
-                    ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                    type="switch",
-                    from_account=account, to_account=nxt,
-                    reason=reason,
-                    util=utilization(account),
-                ))
-                STATE.events = STATE.events[-200:]
+                record_event("switch", account, nxt, reason, utilization(account))
                 verdict = "switched"
             elif quota_hit:
                 verdict = "exhausted"
@@ -781,6 +812,7 @@ async def rotate_status(request: Request):
         accounts[name] = info
     return {
         "active_account": STATE.active_account,
+        "pinned_account": STATE.pinned_account,
         "switch_threshold": THRESHOLD,
         "switch_threshold_7d": THRESHOLD_7D,
         "strategy": STRATEGY,
@@ -797,6 +829,74 @@ async def rotate_status(request: Request):
             for name in CODEX_ACCOUNTS},
         "recent_events": [e.to_json() for e in STATE.events[-10:]],
     }
+
+
+def pinning_device(request: Request) -> tuple[str | None, JSONResponse | None]:
+    """The device asking to pin or release, or the reply that refuses it: 401
+    for an unknown key, 403 for a device not in pin_devices."""
+    device = device_from_request(request)
+    if device is None:
+        return None, JSONResponse({"error": "unknown device key"}, status_code=401)
+    if PIN_DEVICES is not None and device not in PIN_DEVICES:
+        return None, JSONResponse({"error": f"device {device!r} may not pin accounts "
+                                           "(pin_devices in config.json5)"}, status_code=403)
+    return device, None
+
+
+def unusable_reason(name: str) -> str:
+    """Why a not usable() account is not, for a refused pin."""
+    if disabled(name):
+        return "it is disabled in config.json5"
+    if util_7d(name) >= threshold_7d(name):
+        return f"its weekly window is at {util_7d(name):.0%}, over its {threshold_7d(name):.0%} threshold"
+    return f"its 5h window is at {utilization(name):.0%}, over its {threshold(name):.0%} threshold"
+
+
+@app.post("/rotate/pin")
+async def rotate_pin(request: Request):
+    """Switch every device to the `?account=` account now and pin it there: no
+    voluntary switch (threshold, consume-first, priority recovery) leaves it
+    until DELETE /rotate/pin, or until the account stops being usable, which
+    ends the pin (keep_pin). 404 for an unknown account, 409 for one that is
+    not usable now. The pin survives a restart (state.json)."""
+    device, refusal = pinning_device(request)
+    if refusal is not None:
+        return refusal
+    name = request.query_params.get("account", "")
+    if name not in ACCOUNTS:
+        return JSONResponse({"error": f"no account {name!r}", "accounts": list(ACCOUNTS)},
+                            status_code=404)
+    async with state_lock:
+        if not usable(name):
+            return JSONResponse({"error": f"{name} cannot be pinned: {unusable_reason(name)}"},
+                                status_code=409)
+        previous = STATE.active_account
+        if previous != name:
+            STATE.active_account = name
+            STATE.last_switch_ts = time.time()  # after a release, the cooldown runs from here
+            record_event("switch", previous, name, f"pinned by {device}",
+                         utilization(previous) if previous else None)
+        elif STATE.pinned_account != name:
+            record_event("pin", name, name, f"pinned by {device}")
+        STATE.pinned_account = name
+        save_state()
+    return {"active_account": name, "pinned_account": name, "previous_account": previous}
+
+
+@app.delete("/rotate/pin")
+async def rotate_unpin(request: Request):
+    """Release the pin: the normal rules pick the account again from the next
+    reply on. Releasing with no pin on is not an error ("released": null)."""
+    device, refusal = pinning_device(request)
+    if refusal is not None:
+        return refusal
+    async with state_lock:
+        released = STATE.pinned_account
+        if released is not None:
+            STATE.pinned_account = None
+            record_event("unpin", released, released, f"released by {device}")
+            save_state()
+    return {"active_account": STATE.active_account, "released": released}
 
 
 def presented_device_key(request: Request) -> tuple[str, str]:
@@ -1235,11 +1335,7 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes):
         retries += 1
         if wait > 0:
             async with state_lock:
-                STATE.events.append(Event(
-                    ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"), type="hold",
-                    from_account=account, to_account=account,
-                    reason=f"all accounts spent; holding {round(wait)}s"))
-                STATE.events = STATE.events[-200:]
+                record_event("hold", account, account, f"all accounts spent; holding {round(wait)}s")
                 save_state()
             await asyncio.sleep(wait)
 
