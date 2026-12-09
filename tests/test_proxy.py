@@ -337,4 +337,28 @@ check("a device outside pin_devices → 403",
       and call(path="/rotate/pin", method="DELETE").status_code == 403)
 R.PIN_DEVICES = None
 
+# --- 10. warm prompt caches ----------------------------------------------------
+fresh_state("a", {"a": R.Account(util_5h=0.2), "b": R.Account(util_5h=0.1)})
+R.WARM_CACHE_HOLD_MAX_S, R.WARM_CACHE_MIN_TOKENS = 3600, 20000
+cached_body = {"model": "claude-opus-5", "messages": [],
+               "system": [{"type": "text", "text": "s",
+                           "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+use_upstream(lambda req: httpx.Response(200, json={"usage": {
+    "input_tokens": 2, "output_tokens": 9, "cache_read_input_tokens": 50000,
+    "cache_creation_input_tokens": 4000}}, headers=unified()))
+call(body=cached_body, headers={"x-claude-code-session-id": "session-w"})
+cache = R.STATE.warm_caches.get("session-w claude-opus-5")
+check("a reply records its session's warm cache",
+      cache is not None and cache.cached_tokens == 54000 and cache.ttl_s == 3600
+      and cache.account == "a" and cache.device == "laptop")
+call(headers={"x-claude-code-session-id": "session-x"})  # no cache_control breakpoint
+check("a request without a breakpoint records no cache", len(R.STATE.warm_caches) == 1)
+st = call(path="/rotate/status", method="GET").json()
+check("status lists the warm cache as holding",
+      [(c["session_id"], c["holds"]) for c in st["warm_caches"]] == [("session-w", True)]
+      and 3590 <= st["warm_caches"][0]["expires_in_s"] <= 3600
+      and st["warm_cache_hold_max_s"] == 3600 and st["cache_hold_since"] is None)
+r = call(path="/rotate/panel/panel.js", key=None, method="GET")
+check("panel shows the warm caches", "warm_caches" in r.text)
+
 print(f"\nall {PASS} checks passed")

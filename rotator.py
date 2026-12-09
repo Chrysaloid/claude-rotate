@@ -17,7 +17,9 @@ Per request, the proxy:
      headers) to logs/audit.jsonl and state.json,
   5. rotates accounts: consume-first by default (burn the account whose weekly
      window resets soonest — use-it-or-lose-it), with cooldown + hysteresis so
-     accounts never ping-pong at the threshold,
+     accounts never ping-pong at the threshold; a switch that is not urgent
+     waits while a session's prompt cache is still warm on the active account
+     (warm_cache_hold_max_s at most),
   6. tells spent quota apart from per-minute burst 429s — a burst paces the
      same account (keeps the warm prompt cache) instead of rotating,
   7. optionally holds a request open until the soonest window reset when every
@@ -290,6 +292,8 @@ class Config:
     consume_first_margin_s: float = 3600
     hold_max_s: float = 0  # 0 = return 429 when every account is spent
     pin_devices: list[str] | None = None  # devices that may pin an account; None = every device
+    warm_cache_hold_max_s: float = 3600  # 0 = warm prompt caches never hold a switch
+    warm_cache_min_tokens: int = 20_000  # a smaller cached prompt holds nothing
     prices_per_mtok: dict[str, list[float]] = field(default_factory=lambda: dict(DEFAULT_PRICES))
     long_prompt_prices_per_mtok: dict[str, Long_prompt_price] = field(
         default_factory=lambda: dict(DEFAULT_LONG_PROMPT_PRICES))
@@ -423,6 +427,8 @@ SWITCH_MARGIN = CFG.switch_margin
 CF_MARGIN_S = CFG.consume_first_margin_s
 HOLD_MAX_S = CFG.hold_max_s
 PIN_DEVICES = CFG.pin_devices
+WARM_CACHE_HOLD_MAX_S = CFG.warm_cache_hold_max_s
+WARM_CACHE_MIN_TOKENS = CFG.warm_cache_min_tokens
 CODEX_ACCOUNTS = {a.name: a for a in CFG.codex_accounts}
 CODEX_CFG = CFG.codex
 # Each image is a `codex exec` process (~40s); cap how many run at once.
@@ -448,7 +454,7 @@ class Event:
     """One switch, hold, pin or unpin, for /rotate/status. In JSON the two
     accounts are "from" and "to" (`from` is a Python keyword)."""
     ts: str
-    type: str  # "switch", "hold", "pin" (of the account already active) or "unpin"
+    type: str  # "switch", "hold", "pin" (of the account already active), "unpin" or "cache_hold"
     from_account: str
     to_account: str
     reason: str
@@ -467,6 +473,26 @@ class Event:
 
 
 @dataclass(slots=True)
+class Warm_cache:
+    """The prompt cache one Claude Code session keeps on one account for one
+    model, as its last reply left it. The proxy cannot ask the API whether a
+    cache still exists; this is the cache the session's requests asked for, and
+    the API keeps a cache *at most* its TTL after the last request that read or
+    wrote it."""
+    session_id: str
+    model: str | None
+    device: str
+    account: str
+    cached_tokens: int  # the last reply's cache reads + writes: the prompt prefix now cached
+    ttl_s: float  # the longest cache_control TTL the last request asked for
+    last_ts: float  # epoch seconds of that reply
+
+    @property
+    def expires_ts(self) -> float:
+        return self.last_ts + self.ttl_s
+
+
+@dataclass(slots=True)
 class State:
     """What the proxy keeps across restarts; persisted as state.json."""
     active_account: str | None = None
@@ -475,12 +501,22 @@ class State:
     last_switch_ts: float = 0
     codex: dict[str, codex_image.Codex_account] = field(default_factory=dict)
     pinned_account: str | None = None  # POST /rotate/pin's account, always the active one
+    # warm_cache_key() -> the session's cache; expired ones are dropped on the next reply
+    warm_caches: dict[str, Warm_cache] = field(default_factory=dict)
+    cache_hold_since: float | None = None  # when warm caches first held the voluntary switch still wanted
 
     @classmethod
     def from_json(cls, data: dict) -> "State":
         state = from_json(cls, data, "state.json")
         state.accounts = {name: from_json(Account, info, f"state.json account {name!r}")
                           for name, info in state.accounts.items()}
+        warm_caches = {}
+        for key, cache in state.warm_caches.items():
+            try:
+                warm_caches[key] = from_json(Warm_cache, cache, f"state.json warm cache {key!r}")
+            except TypeError as e:  # a required field missing
+                print(f"warning: dropping a state.json warm cache ({e}): {cache}", file=sys.stderr)
+        state.warm_caches = warm_caches
         events = []
         for event in state.events:
             try:
@@ -662,6 +698,80 @@ def keep_pin(account: str, quota_hit: bool) -> bool:
     return False
 
 
+# A cache_control breakpoint's "ttl" in seconds; a breakpoint without one is
+# "5m", and a value not listed here counts as "5m" too.
+CACHE_TTL_S = {"5m": 300.0, "1h": 3600.0}
+
+
+def cache_ttl_s(payload: object) -> float | None:
+    """The longest prompt-cache TTL a /v1/messages request body asks for, over
+    all of its cache_control breakpoints (in system, tools, messages, or the
+    top-level one of automatic caching); None when it sets no breakpoint."""
+    longest = None
+    stack = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            control = node.get("cache_control")
+            if isinstance(control, dict):
+                ttl = CACHE_TTL_S.get(control.get("ttl", "5m"), CACHE_TTL_S["5m"])
+                longest = ttl if longest is None else max(longest, ttl)
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend(v for v in node if isinstance(v, (dict, list)))
+    return longest
+
+
+def warm_cache_key(session_id: str, model: str | None) -> str:
+    """STATE.warm_caches' key: a cache belongs to one model, and a session's
+    side requests to a small model must not overwrite its main model's cache."""
+    return f"{session_id} {model}"
+
+
+def note_warm_cache(session_id: str | None, model: str | None, device: str, account: str,
+                    usage: dict | None, ttl_s: float | None, now: float) -> None:
+    """Record the prompt cache a successful /v1/messages reply read or wrote,
+    and drop the caches that have expired. A reply without Claude Code's
+    session id, a cache_control breakpoint or any cached tokens records
+    nothing. Saved with the next save_state()."""
+    for key in [k for k, c in STATE.warm_caches.items() if c.expires_ts <= now]:
+        del STATE.warm_caches[key]
+    if not session_id or ttl_s is None or not usage:
+        return
+    cached = (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+    if cached:
+        STATE.warm_caches[warm_cache_key(session_id, model)] = Warm_cache(
+            session_id=session_id, model=model, device=device, account=account,
+            cached_tokens=cached, ttl_s=ttl_s, last_ts=now)
+
+
+def holding_caches(account: str, now: float) -> list[Warm_cache]:
+    """The warm caches on `account` big enough to hold a voluntary switch off
+    it: at least warm_cache_min_tokens cached and not expired."""
+    return [c for c in STATE.warm_caches.values()
+            if c.account == account and c.expires_ts > now and c.cached_tokens >= WARM_CACHE_MIN_TOKENS]
+
+
+def cache_hold(account: str, reason: str, now: float) -> bool:
+    """Whether the voluntary switch `reason` (priority recovery or
+    consume-first) off the active `account` waits, because a session's prompt
+    cache is still warm there - a switch would make that session write its
+    whole prompt again on the other account. It waits until no holding_caches()
+    are left, but at most warm_cache_hold_max_s from the first request it held,
+    so sessions that keep their caches warm all day cannot stop it for good.
+    The first hold is recorded as a "cache_hold" event. Call under state_lock."""
+    warm = holding_caches(account, now) if WARM_CACHE_HOLD_MAX_S > 0 else []
+    if not warm:
+        STATE.cache_hold_since = None
+        return False
+    if STATE.cache_hold_since is None:
+        STATE.cache_hold_since = now
+        record_event("cache_hold", account, account,
+                     f"{reason} held: {len(warm)} warm prompt cache(s), "
+                     f"{sum(c.cached_tokens for c in warm)} tokens")
+    return now - STATE.cache_hold_since < WARM_CACHE_HOLD_MAX_S
+
+
 async def note_response(account: str, headers: httpx.Headers, status: int) -> str | None:
     """Update account state from unified rate-limit headers; maybe switch.
 
@@ -714,6 +824,7 @@ async def note_response(account: str, headers: httpx.Headers, status: int) -> st
             # A pinned account is left only once its pin ends (keep_pin).
             nxt = account if keep_pin(account, quota_hit) else pick_account()
             reason = None
+            wanted = None  # a voluntary switch that warm prompt caches may hold (cache_hold)
             if nxt != account:
                 if quota_hit:
                     reason = "quota_exhausted"  # hard stop: no cooldown, no margin
@@ -731,15 +842,22 @@ async def note_response(account: str, headers: httpx.Headers, status: int) -> st
                 elif cooled and usable(nxt):
                     if priority(nxt) < priority(account):
                         # A preferred account has room again — pull traffic back.
-                        reason = "priority_recovery"
+                        wanted = "priority_recovery"
                     elif (STRATEGY == "consume-first"
                           and weekly_reset(nxt) < weekly_reset(account) - CF_MARGIN_S):
                         # Use-it-or-lose-it: proactively jump to an account whose
                         # weekly window expires clearly sooner than the active one's.
-                        reason = "consume_first"
+                        wanted = "consume_first"
+                    # Neither is urgent: the active account is still usable, so a
+                    # session's warm prompt cache on it may hold the switch a while.
+                    if wanted and not cache_hold(account, wanted, now):
+                        reason = wanted
+            if wanted is None:
+                STATE.cache_hold_since = None  # the next held switch starts its own hold
             if reason:
                 STATE.active_account = nxt
                 STATE.last_switch_ts = now
+                STATE.cache_hold_since = None
                 record_event("switch", account, nxt, reason, utilization(account))
                 verdict = "switched"
             elif quota_hit:
@@ -810,6 +928,10 @@ async def rotate_status(request: Request):
         if info.get("reset_7d"):
             info["reset_7d_in_h"] = max(0, round((info["reset_7d"] - now) / 3600, 1))
         accounts[name] = info
+    holding = holding_caches(STATE.active_account, now) if WARM_CACHE_HOLD_MAX_S > 0 else []
+    warm_caches = [dict(asdict(c), expires_in_s=round(c.expires_ts - now), holds=c in holding)
+                   for c in sorted(STATE.warm_caches.values(), key=lambda c: c.expires_ts)
+                   if c.expires_ts > now]
     return {
         "active_account": STATE.active_account,
         "pinned_account": STATE.pinned_account,
@@ -817,6 +939,12 @@ async def rotate_status(request: Request):
         "switch_threshold_7d": THRESHOLD_7D,
         "strategy": STRATEGY,
         "hold_max_s": HOLD_MAX_S,
+        "warm_cache_hold_max_s": WARM_CACHE_HOLD_MAX_S,
+        "warm_cache_min_tokens": WARM_CACHE_MIN_TOKENS,
+        # Set while warm caches hold a voluntary switch (cache_hold); with
+        # warm_cache_hold_max_s it says when the switch goes ahead regardless.
+        "cache_hold_since": STATE.cache_hold_since,
+        "warm_caches": warm_caches,  # the soonest to expire first
         "accounts": accounts,
         "codex_accounts": {
             name: dict(asdict(STATE.codex.get(name, codex_image.Codex_account())),
@@ -874,6 +1002,7 @@ async def rotate_pin(request: Request):
         if previous != name:
             STATE.active_account = name
             STATE.last_switch_ts = time.time()  # after a release, the cooldown runs from here
+            STATE.cache_hold_since = None
             record_event("switch", previous, name, f"pinned by {device}",
                          utilization(previous) if previous else None)
         elif STATE.pinned_account != name:
@@ -1520,9 +1649,12 @@ async def proxy(request: Request, path: str):
     fwd_headers.pop("x-api-key", None)
 
     model = None
+    ttl_s = None  # the prompt-cache TTL the request asks for (cache_ttl_s)
     if body and request.method == "POST":
         try:
-            model = json.loads(body).get("model")
+            payload = json.loads(body)
+            model = payload.get("model")
+            ttl_s = cache_ttl_s(payload)
         except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
             pass
 
@@ -1543,6 +1675,12 @@ async def proxy(request: Request, path: str):
                     if k.lower() not in HOP and k.lower() != "content-encoding"}
     resp_headers["x-rotate-account"] = account
 
+    def note_cache() -> None:
+        """Record the session's prompt cache, before note_response() decides on
+        a switch - which the cache may hold - and saves the state."""
+        if upstream.status_code == 200 and rec["path"] == "/v1/messages":
+            note_warm_cache(session_id, model, device, account, rec.get("usage"), ttl_s, time.time())
+
     if "text/event-stream" in upstream.headers.get("content-type", ""):
         usage_acc: dict = {}
 
@@ -1556,6 +1694,7 @@ async def proxy(request: Request, path: str):
                 rec["usage"] = summarize_usage(usage_acc)
                 rec.update(rate_limit_fields(upstream.headers))
                 audit(rec)
+                note_cache()
                 await note_response(account, upstream.headers, upstream.status_code)
 
         return StreamingResponse(relay(), status_code=upstream.status_code,
@@ -1571,6 +1710,7 @@ async def proxy(request: Request, path: str):
     rec.update(rate_limit_fields(upstream.headers))
     if rec["path"].startswith("/v1/messages") or rec.get("usage"):
         audit(rec)
+    note_cache()
     if not noted:
         await note_response(account, upstream.headers, upstream.status_code)
     return Response(content=content, status_code=upstream.status_code, headers=resp_headers)

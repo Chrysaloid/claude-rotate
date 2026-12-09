@@ -53,6 +53,17 @@ async function refresh() {
 	}
 	if (h) h += '<p class="muted"><span class="pace"></span>= the elapsed share of the window: a bar past it is using the limit faster than the window runs out</p>';
 	document.getElementById("accounts").innerHTML = h;
+	// /rotate/status' warm_caches: each session's prompt cache; "holds" = one that
+	// makes a consume-first or priority-recovery switch off the active account wait.
+	const warm = st.warm_caches || [];
+	let wh = warm.length ? "<tr><th>device</th><th>session</th><th>model</th><th>account</th><th>cached</th><th>expires in</th><th></th></tr>" : "";
+	for (const c of warm) wh += `<tr><td>${c.device}</td><td class="muted">${c.session_id.slice(0, 8)}</td><td>${c.model || "—"}</td><td>${c.account}</td>` +
+		`<td>${fmt(c.cached_tokens)}</td><td>${Math.ceil(c.expires_in_s / 60)} min</td><td>${c.holds ? '<span class="active">holds</span>' : ""}</td></tr>`;
+	document.getElementById("t-warm").innerHTML = wh;
+	const held = st.cache_hold_since ? (Date.now() / 1000 - st.cache_hold_since) / 60 : null;
+	document.getElementById("cache-hold").textContent = held !== null ?
+		`a switch waits for these caches: ${Math.floor(held)} of at most ${Math.round(st.warm_cache_hold_max_s / 60)} min` :
+		warm.length ? "" : "none";
 	document.getElementById("alerts").innerHTML = stats.alerts.length ?
 		stats.alerts.map(a => `<div class="alert-${a.level}">⚠ ${a.text}</div>`).join("") : "none";
 	// pro_plan_pln: the $ equiv as the zł share of a month of Pro plans (rotator.pro_plan_equivalent).
