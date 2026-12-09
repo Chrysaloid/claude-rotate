@@ -1,5 +1,6 @@
 """Offline tests for claude-rotate switch logic (pick_account / note_response)."""
 import asyncio
+import json
 import sys
 import time
 import types
@@ -325,5 +326,99 @@ check("a pin on another account is dropped", R.STATE.pinned_account is None
       and R.STATE.events[0].reason == "not_active")
 check("pinned_account round-trips through state.json",
       R.State.from_json({"active_account": "a", "pinned_account": "a"}).pinned_account == "a")
+
+# 16. warm prompt caches: the TTL a request asks for, what a reply records, and
+# the hold they put on a voluntary switch
+check("ttl: none without a breakpoint", R.cache_ttl_s({"messages": [{"content": "x"}]}) is None)
+check("ttl: a breakpoint without a ttl is 5 minutes",
+      R.cache_ttl_s({"system": [{"type": "text", "cache_control": {"type": "ephemeral"}}]}) == 300)
+check("ttl: the longest breakpoint wins",
+      R.cache_ttl_s({"system": [{"cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                     "messages": [{"content": [{"cache_control": {"type": "ephemeral"}}]}]}) == 3600)
+check("ttl: automatic caching's top-level breakpoint counts",
+      R.cache_ttl_s({"cache_control": {"type": "ephemeral", "ttl": "1h"}}) == 3600)
+
+R.ACCOUNTS = {n: acct(n) for n in "abc"}
+R.WARM_CACHE_HOLD_MAX_S, R.WARM_CACHE_MIN_TOKENS = 3600, 20000
+fresh_state("a")
+t = time.time()
+big = {"input_tokens": 2, "cache_read_input_tokens": 50000, "cache_creation_input_tokens": 4000}
+R.note_warm_cache("s1", "opus", "pc", "a", big, 3600, t)
+R.note_warm_cache("s1", "haiku", "pc", "a", {"cache_creation_input_tokens": 3000}, 300, t)
+R.note_warm_cache(None, "opus", "pc", "a", big, 3600, t)  # no session id
+R.note_warm_cache("s2", "opus", "pc", "a", big, None, t)  # no breakpoint
+R.note_warm_cache("s3", "opus", "pc", "a", {"input_tokens": 5}, 3600, t)  # nothing cached
+check("a reply records its session's cache, per model",
+      set(R.STATE.warm_caches) == {"s1 opus", "s1 haiku"}
+      and R.STATE.warm_caches["s1 opus"].cached_tokens == 54000
+      and R.STATE.warm_caches["s1 opus"].expires_ts == t + 3600)
+check("only a big enough cache holds", [c.model for c in R.holding_caches("a", t)] == ["opus"])
+R.note_warm_cache("s4", "opus", "pc", "b", big, 3600, t + 400)
+check("an expired cache is dropped on the next reply", "s1 haiku" not in R.STATE.warm_caches)
+check("a cache on another account does not hold", len(R.holding_caches("a", t)) == 1)
+
+
+def consume_first_due():
+    """b's weekly window resets clearly sooner than a's: a consume-first switch is due."""
+    R.STATE.accounts = {
+        "a": R.Account(util_5h=0.2, util_7d=0.1, reset_7d=now + 500000),
+        "b": R.Account(util_5h=0.1, util_7d=0.1, reset_7d=now + 100000),
+        "c": R.Account(util_5h=0.1, util_7d=0.1, reset_7d=now + 300000),
+    }
+
+
+def warm_on_a():
+    """A fresh state with one big warm cache on the active account a."""
+    fresh_state("a")
+    R.STATE.warm_caches = {"s1 opus": R.Warm_cache("s1", "opus", "pc", "a", 54000, 3600, time.time())}
+
+
+consume_first_due()
+v = run(R.note_response("a", headers(u5=0.2, u7=0.1), 200))
+check("a warm cache holds consume-first", v is None and R.STATE.active_account == "a"
+      and R.STATE.events[-1].type == "cache_hold"
+      and R.STATE.events[-1].reason == "consume_first held: 1 warm prompt cache(s), 54000 tokens"
+      and R.STATE.cache_hold_since is not None)
+n_events = len(R.STATE.events)
+v = run(R.note_response("a", headers(u5=0.2, u7=0.1), 200))
+check("the hold goes on without another event", v is None and len(R.STATE.events) == n_events)
+R.STATE.cache_hold_since = time.time() - 3601
+v = run(R.note_response("a", headers(u5=0.2, u7=0.1), 200))
+check("the hold ends after warm_cache_hold_max_s", v == "switched" and R.STATE.active_account == "b"
+      and R.STATE.events[-1].reason == "consume_first" and R.STATE.cache_hold_since is None)
+
+warm_on_a()
+R.STATE.warm_caches["s1 opus"].last_ts -= 3601
+consume_first_due()
+v = run(R.note_response("a", headers(u5=0.2, u7=0.1), 200))
+check("an expired cache holds nothing", v == "switched" and R.STATE.active_account == "b")
+
+warm_on_a()
+consume_first_due()
+R.WARM_CACHE_HOLD_MAX_S = 0
+v = run(R.note_response("a", headers(u5=0.2, u7=0.1), 200))
+check("warm_cache_hold_max_s 0 holds nothing", v == "switched")
+R.WARM_CACHE_HOLD_MAX_S = 3600
+
+warm_on_a()
+consume_first_due()
+R.STATE.accounts["a"].util_5h = 0.85
+v = run(R.note_response("a", headers(u5=0.85, u7=0.1), 200))
+check("a threshold switch never waits", v == "switched" and R.STATE.events[-1].reason == "utilization>=0.8")
+
+warm_on_a()
+R.ACCOUNTS["a"].priority = 200
+R.STATE.accounts = {"a": R.Account(util_5h=0.2), "b": R.Account(util_5h=0.1), "c": R.Account(util_5h=0.1)}
+v = run(R.note_response("a", headers(u5=0.2), 200))
+check("a warm cache holds priority recovery", v is None and R.STATE.active_account == "a"
+      and R.STATE.events[-1].reason.startswith("priority_recovery held"))
+R.ACCOUNTS["a"].priority = 100
+v = run(R.note_response("a", headers(u5=0.2), 200))
+check("the hold is reset once no voluntary switch is due", v is None and R.STATE.cache_hold_since is None)
+
+kept = R.State(warm_caches={"s1 opus": R.Warm_cache("s1", "opus", "pc", "a", 54000, 3600, 5.0)},
+               cache_hold_since=7.0)
+check("warm caches and the hold round-trip through state.json",
+      R.State.from_json(json.loads(json.dumps(kept.to_json()))) == kept)
 
 print(f"\nall {PASS} checks passed")

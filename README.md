@@ -478,6 +478,8 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `consume_first_margin_s` | proactive switch only if the candidate's weekly reset is this much sooner (default 3600) |
 | `hold_max_s` | when *every* account is spent, hold the request open up to this long waiting for a window reset instead of returning 429 (default 0 = off) |
 | `pin_devices` | device names that may pin an account through `/rotate/pin` (see [Pin an account](#pin-an-account)); left out or `null` = every device |
+| `warm_cache_hold_max_s` | how long at most a consume-first or priority-recovery switch waits for warm prompt caches on the active account — see *Warm prompt caches* below (default 3600; 0 = off) |
+| `warm_cache_min_tokens` | only a session whose cached prompt is at least this big makes a switch wait (default 20000) |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cache hit]` $ per MTok for the cost columns, by substring of the model id; the first pattern the id contains wins, so put a version (`opus-5-5`) before its family (`opus`). A missing cache-hit price, and the 5-minute and 1-hour cache writes (a write not reported as 5-minute is a 1-hour one), are factors of the input price: `DEFAULT_CACHE_READ_FACTOR`, `CACHE_WRITE_5M_FACTOR` and `CACHE_WRITE_1H_FACTOR` in `rotator.py` |
 | `long_prompt_prices_per_mtok` | `pattern → {over_tokens, price}`: a request whose prompt (input + cache reads + cache writes) is over `over_tokens` costs `price` (like a `prices_per_mtok` entry) instead; matched like `prices_per_mtok`. An `initial_consumption_record` sums many requests, so it never gets these prices |
 | `alerts` | `device_tokens_per_hour`, `expensive_model_patterns`, `util_warn` (each optional) |
@@ -509,6 +511,20 @@ weekly window under `switch_threshold_7d` — its own values from
   exhausted) does *not* rotate — rotating would move the burst to the next
   account and throw away its warm prompt cache. The account is paced for
   `retry-after` seconds and the request retried.
+- **Warm prompt caches**: a prompt cache belongs to one account, so after a
+  switch every session writes its whole prompt again on the new account (at
+  2× the input price with Claude Code's 1-hour cache). The proxy keeps track of
+  each Claude Code session's cache, per `x-claude-code-session-id` and model:
+  the prompt prefix the last reply read or wrote, and when it expires - the
+  longest `cache_control` TTL that request asked for, counted from the reply.
+  While a cache of at least `warm_cache_min_tokens` is warm on the active
+  account, a `priority_recovery` or `consume_first` switch waits (a
+  `cache_hold` event) until none is, but at most `warm_cache_hold_max_s` from
+  the first request it held. Threshold, quota and benched-account switches never
+  wait: the active account is no longer usable then. `/rotate/status` lists the
+  caches as `warm_caches` and the panel shows them; they are kept in
+  `state.json`. The API keeps a cache *at most* its TTL, so this is an
+  estimate.
 - **Hold-until-reset** (`hold_max_s` > 0): when every account is spent, the
   proxy keeps the request open and retries after the soonest 5h reset instead
   of failing — an unattended CI/agent run finishes on its own instead of dying
