@@ -1,12 +1,21 @@
 "use strict";
 const KEY = new URLSearchParams(location.search).get("key");
 function fmt(n) {return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n)}
-// extra_columns: [{title, cell(row, key) -> html}, ...] after the $ equiv column;
-// label(key, row) -> the first cell's html.
-function table(el, data, extra_columns = [], label = k => k) {
+// Whole minutes in the past as "just now", "5 min ago", "3.5 h ago" or "2.1 d ago".
+function ago(minutes) {
+	return minutes < 1 ? "just now" : minutes < 60 ? minutes + " min ago" :
+		minutes < 48 * 60 ? (minutes / 60).toFixed(1) + " h ago" : (minutes / 1440).toFixed(1) + " d ago";
+}
+// An ISO 8601 date and time from the server as "2026-12-12 18:24:15 (just now)":
+// its own wall-clock time, without the offset, and how long ago it was.
+function when(iso) {
+	return `${iso.replace("T", " ").slice(0, 19)} (${ago(Math.round((Date.now() - Date.parse(iso)) / 60000))})`;
+}
+// extra_columns: [{title, cell(row, key) -> html}, ...] after the $ equiv column.
+function table(el, data, extra_columns = []) {
 	let h = "<tr><th></th><th>req</th><th>in</th><th>out</th><th>cache r</th><th>cache w</th><th>$ equiv</th>" +
 		extra_columns.map(c => `<th>${c.title}</th>`).join("") + "</tr>";
-	for (const [k, v] of Object.entries(data)) h += `<tr><td>${label(k, v)}</td><td>${v.requests}</td><td>${fmt(v.input_tokens)}</td><td>${fmt(v.output_tokens)}</td><td>${fmt(v.cache_read)}</td><td>${fmt(v.cache_write)}</td><td>$${v.cost_usd.toFixed(2)}</td>` +
+	for (const [k, v] of Object.entries(data)) h += `<tr><td>${k}</td><td>${v.requests}</td><td>${fmt(v.input_tokens)}</td><td>${fmt(v.output_tokens)}</td><td>${fmt(v.cache_read)}</td><td>${fmt(v.cache_write)}</td><td>$${v.cost_usd.toFixed(2)}</td>` +
 		extra_columns.map(c => `<td>${c.cell(v, k)}</td>`).join("") + "</tr>";
 	el.innerHTML = h;
 }
@@ -27,10 +36,7 @@ async function refresh() {
 	for (const [name, d] of Object.entries(stats.devices || {})) {
 		const status = d.online ? '<span class="active">● online</span>' : '<span class="muted">○ idle</span>';
 		// last_seen_min comes from the whole audit log: null only for a device with no request in it at all.
-		const seen = d.last_seen_min === null ? "never" : d.last_seen_min < 1 ? "just now" :
-			d.last_seen_min < 60 ? d.last_seen_min + " min ago" :
-			d.last_seen_min < 48 * 60 ? (d.last_seen_min / 60).toFixed(1) + " h ago" :
-			(d.last_seen_min / 1440).toFixed(1) + " d ago";
+		const seen = d.last_seen_min === null ? "never" : ago(d.last_seen_min);
 		rh += `<tr><td>${name}</td><td>${d.owner}</td><td>${status}</td><td>${seen}</td><td>${d.last_model || "—"}</td><td>${d.last_account || "—"}</td><td>${d.req_1h}</td><td>${fmt(d.tokens_1h)}</td></tr>`;
 	}
 	document.getElementById("t-roster").innerHTML = rh;
@@ -72,9 +78,8 @@ async function refresh() {
 	const payable = stats.payment_owners || [];
 	table(document.getElementById("t-owner"), stats.by_owner,
 		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł` }].concat(
-			payable.length ? [{ title: "payment", cell: (v, k) => payable.includes(k) ?
-				`<button class="payment-done" data-owner="${k}">Payment done</button>` : "" }] : []),
-		(k, v) => k + (v.since ? ` <span class="muted">since ${v.since}</span>` : ""));
+			payable.length ? [{ title: "payment", cell: (_, k) => payable.includes(k) ?
+				`<button class="payment-done" data-owner="${k}">Payment done</button>` : "" }] : []));
 	table(document.getElementById("t-device"), stats.by_device);
 	table(document.getElementById("t-model"), stats.by_model);
 	table(document.getElementById("t-account"), stats.by_account);
@@ -95,8 +100,8 @@ document.getElementById("t-owner").addEventListener("click", async e => {
 		const r = await fetch(`/rotate/payment?owner=${encodeURIComponent(owner)}&key=${KEY}`, { method: "POST" });
 		const body = await r.json();
 		message.className = r.ok ? "muted" : "alert-warn";
-		message.textContent = r.ok ? `${owner}'s payment marked done at ${body.date}` +
-			(body.previous_date ? ` (the previous one: ${body.previous_date})` : "") : `⚠ ${body.error}`;
+		message.textContent = r.ok ? `${owner}'s payment marked done at ${when(body.date)}` +
+			(body.previous_date ? `; the previous one: ${when(body.previous_date)}` : "") : `⚠ ${body.error}`;
 	} catch (err) {
 		message.className = "alert-warn";
 		message.textContent = `⚠ ${err}`;
