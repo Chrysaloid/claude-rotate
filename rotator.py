@@ -29,6 +29,8 @@ GET /rotate/status (device-key auth) returns live state for the admin page;
 GET /rotate/panel serves that page, whose HTML, CSS and JS live in panel/.
 POST /rotate/pin?account=<name> switches every device to that account now and
 pins it there; DELETE /rotate/pin releases the pin (pin_devices may do both).
+POST /rotate/payment?owner=<name> - the panel's "Payment done" button - marks
+an owner's payment done now in last_payment_date.json (payment_admins may).
 """
 
 import asyncio
@@ -37,7 +39,7 @@ import os
 import sys
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import ClassVar, TypeVar
 
@@ -60,6 +62,9 @@ CONFIDENTIAL_PATH = ROOT / "confidential.json"
 SETTINGS_PATH = ROOT / "config.json5"
 LEGACY_CONFIG_PATH = ROOT / "config.json"  # the single-file layout; ./setup.py migrate splits it
 STATE_PATH = ROOT / "state.json"
+# owner -> their last payment, written by the panel's "Payment done" button
+# (POST /rotate/payment); the panel counts each owner's consumption from it.
+LAST_PAYMENT_PATH = ROOT / "last_payment_date.json"
 AUDIT_PATH = ROOT / "logs" / "audit.jsonl"
 
 UPSTREAM = "https://api.anthropic.com"
@@ -214,10 +219,10 @@ class Consumption_record:
 @dataclass(slots=True)
 class Owner_config:
     """An entry of config.json5's "owners": the devices one person owns, for
-    the panel's consumption by owner since their last payment."""
+    the panel's consumption by owner since their last payment (which is in
+    last_payment_date.json, not here)."""
     # Device names, old ones too: an audit record keeps the name it was made under.
     devices: list[str] = field(default_factory=list)
-    last_payment_date: str | None = None  # ISO 8601, like Consumption_record.date; None = count everything
     initial_consumption_record: Consumption_record | None = None
 
 
@@ -300,7 +305,7 @@ class Config:
     alerts: Alerts_config = field(default_factory=Alerts_config)
     codex: Codex_config = field(default_factory=Codex_config)
     owners: dict[str, Owner_config] = field(default_factory=dict)  # owner name -> Owner_config
-    default_owner: str | None = None  # owns every device no owner lists
+    payment_admins: list[str] | None = None  # owners whose devices may mark payments done; None = every device
     weekly_usd_limit: float = 300.0  # API-equivalent $ a Pro plan's weekly limit is worth
     pro_plan_pln: float = 89.99  # a Pro plan's monthly price in zł
 
@@ -323,13 +328,9 @@ def owner_from_json(name: str, data: dict | None) -> Owner_config:
     """An "owners" entry, its initial_consumption_record's usage as
     Model_consumption dataclasses. A malformed initial_consumption_record, or
     one whose date does not parse, is dropped with a warning rather than stop
-    the proxy; a last_payment_date that does not parse warns too, and counts
-    everything."""
+    the proxy."""
     where = f"config.json5 owners {name!r}"
     owner = from_json(Owner_config, data or {}, where)
-    if owner.last_payment_date is not None and parse_iso_ts(owner.last_payment_date) is None:
-        print(f"warning: {where} last_payment_date {owner.last_payment_date!r} is no ISO 8601 "
-              "date; counting all of their usage", file=sys.stderr)
     record = owner.initial_consumption_record
     if record is not None:
         where_record = f"{where} initial_consumption_record"
@@ -1154,9 +1155,66 @@ def bump(buckets: dict[str, Usage_bucket], key: str, usage: Token_usage) -> None
 
 
 # Consumption by owner: config.json5's "owners" give each device an owner, and
-# the panel sums each owner's audit records since their last payment, plus the
-# initial_consumption_record when it is dated at or after that payment.
-NO_OWNER = "(no owner)"  # a device no owner lists, with no default_owner either
+# the panel sums each owner's audit records since their last payment (from
+# last_payment_date.json), plus the initial_consumption_record when it is dated
+# at or after that payment.
+NO_OWNER = "(no owner)"  # a device no owner lists
+
+
+@dataclass(slots=True)
+class Last_payment:
+    """An owner's entry in last_payment_date.json."""
+    date: str  # ISO 8601, like Consumption_record.date
+
+
+def read_last_payments() -> dict[str, Last_payment]:
+    """last_payment_date.json as owner -> Last_payment; {} when there is no
+    such file. Raises ValueError for a file that is no JSON object of entries
+    with an ISO 8601 "date", and OSError for one that cannot be read."""
+    if not LAST_PAYMENT_PATH.exists():
+        return {}
+    data = json.loads(LAST_PAYMENT_PATH.read_text())  # JSONDecodeError is a ValueError
+    if not isinstance(data, dict):
+        raise ValueError("no JSON object")
+    payments = {}
+    for owner, entry in data.items():
+        where = f"{LAST_PAYMENT_PATH.name} {owner!r}"
+        try:
+            payment = from_json(Last_payment, entry, where)
+        except (TypeError, AttributeError) as e:  # no "date", or no JSON object
+            raise ValueError(f"{where}: {e}") from None
+        if parse_iso_ts(payment.date) is None:
+            raise ValueError(f"{where}: date {payment.date!r} is no ISO 8601 date")
+        payments[owner] = payment
+    return payments
+
+
+def save_last_payments(payments: dict[str, Last_payment]) -> None:
+    """Write last_payment_date.json, pretty-printed, by write-then-rename like
+    save_state()."""
+    tmp = LAST_PAYMENT_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({owner: asdict(p) for owner, p in payments.items()}, indent=2) + "\n")
+    tmp.replace(LAST_PAYMENT_PATH)
+
+
+def load_last_payments() -> dict[str, Last_payment]:
+    """read_last_payments() at startup: a file that cannot be read warns and
+    counts as no payments rather than stop the proxy."""
+    try:
+        return read_last_payments()
+    except (OSError, ValueError) as e:
+        print(f"warning: ignoring {LAST_PAYMENT_PATH.name} ({e}); counting all of every owner's "
+              "usage until it is fixed", file=sys.stderr)
+        return {}
+
+
+LAST_PAYMENTS = load_last_payments()
+
+
+def last_payment_date(owner: str) -> str | None:
+    """The date of `owner`'s last payment; None = count all of their usage."""
+    payment = LAST_PAYMENTS.get(owner)
+    return payment.date if payment is not None else None
 
 
 def device_owners() -> dict[str, str]:
@@ -1175,7 +1233,17 @@ def device_owners() -> dict[str, str]:
 
 def owner_of(device: str, owners: dict[str, str]) -> str:
     """The owner of `device`, given device_owners()."""
-    return owners.get(device) or CFG.default_owner or NO_OWNER
+    return owners.get(device, NO_OWNER)
+
+
+def payment_owners(device: str) -> list[str]:
+    """The owners whose payments `device` may mark done: every configured one
+    for a device of a payment_admins owner, or for any device while
+    payment_admins is left out; none for any other device."""
+    admins = CFG.payment_admins
+    if admins is not None and device_owners().get(device) not in admins:
+        return []
+    return list(CFG.owners)
 
 
 @dataclass(slots=True, frozen=True)
@@ -1192,7 +1260,7 @@ def owner_windows() -> dict[str, Owner_window]:
     its date, so records count from that date then."""
     windows: dict[str, Owner_window] = {}
     for name, owner in CFG.owners.items():
-        paid = parse_iso_ts(owner.last_payment_date)
+        paid = parse_iso_ts(last_payment_date(name))
         since = paid if paid is not None else float("-inf")
         record = owner.initial_consumption_record
         record_ts = parse_iso_ts(record.date) if record is not None else None
@@ -1305,17 +1373,15 @@ def _tail_audit() -> None:
 
 def aggregate_owners() -> dict[str, Owner_bucket]:
     """Owner -> their Owner_bucket since their last payment. Every configured
-    owner and default_owner is listed, used or not. Call after _tail_audit()."""
+    owner is listed, used or not. Call after _tail_audit()."""
     names = list(CFG.owners)
-    if CFG.default_owner and CFG.default_owner not in names:
-        names.append(CFG.default_owner)
     names += [n for n in _AUDIT_CACHE.owners if n not in names]
     windows = owner_windows()
     by_owner = {}
     for name in names:
         owner = CFG.owners.get(name) or Owner_config()
         logged = _AUDIT_CACHE.owners.get(name) or Usage_bucket()
-        bucket = by_owner[name] = Owner_bucket(**asdict(logged), since=owner.last_payment_date)
+        bucket = by_owner[name] = Owner_bucket(**asdict(logged), since=last_payment_date(name))
         if windows.get(name, Owner_window()).initial_record_counts:
             for consumption in owner.initial_consumption_record.usage.values():
                 bucket.add(consumption, consumption.requests)
@@ -1394,9 +1460,49 @@ def aggregate_audit() -> dict:
 
 @app.get("/rotate/stats")
 async def rotate_stats(request: Request):
-    if device_from_request(request) is None:
+    """aggregate_audit(), with the owners whose payments the asking device may
+    mark done (payment_owners), for the panel's "Payment done" buttons."""
+    device = device_from_request(request)
+    if device is None:
         return JSONResponse({"error": "unknown device key"}, status_code=401)
-    return aggregate_audit()
+    return {**aggregate_audit(), "payment_owners": payment_owners(device)}
+
+
+@app.post("/rotate/payment")
+async def rotate_payment(request: Request):
+    """Mark the `?owner=` owner's payment done now: their date in
+    last_payment_date.json becomes this moment, and the panel counts their
+    consumption from it. 401 for an unknown key, 403 for a device outside
+    payment_admins, 404 for an owner config.json5 does not list, and 500 for a
+    last_payment_date.json that cannot be read - it is then left as it is."""
+    import datetime as dt
+
+    global LAST_PAYMENTS
+    device = device_from_request(request)
+    if device is None:
+        return JSONResponse({"error": "unknown device key"}, status_code=401)
+    name = request.query_params.get("owner", "")
+    if not payment_owners(device):
+        return JSONResponse({"error": f"device {device!r} may not mark payments "
+                                       "(payment_admins in config.json5)"}, status_code=403)
+    if name not in CFG.owners:
+        return JSONResponse({"error": f"no owner {name!r}", "owners": list(CFG.owners)},
+                            status_code=404)
+    # Read again rather than trust LAST_PAYMENTS: a hand edit since the start is
+    # kept, and a file that no longer parses is not overwritten.
+    try:
+        payments = read_last_payments()
+    except (OSError, ValueError) as e:
+        return JSONResponse({"error": f"cannot read {LAST_PAYMENT_PATH.name}: {e}"}, status_code=500)
+    previous = payments.get(name)
+    date = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    payments[name] = replace(previous, date=date) if previous else Last_payment(date=date)
+    save_last_payments(payments)
+    LAST_PAYMENTS = payments
+    _AUDIT_CACHE.reset()  # the owners' sums are kept since their payments: count them again
+    print(f"payment of {name!r} marked done by {device} at {date}"
+          f" (previous: {previous.date if previous else None})", file=sys.stderr)
+    return {"owner": name, "date": date, "previous_date": previous.date if previous else None}
 
 
 # The panel's page, style and script live in panel/ and are read per request,

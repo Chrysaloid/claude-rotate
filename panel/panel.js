@@ -1,13 +1,13 @@
 "use strict";
 const KEY = new URLSearchParams(location.search).get("key");
 function fmt(n) {return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n)}
-// extra_columns: [{title, cell(row) -> html}, ...] after the $ equiv column;
+// extra_columns: [{title, cell(row, key) -> html}, ...] after the $ equiv column;
 // label(key, row) -> the first cell's html.
 function table(el, data, extra_columns = [], label = k => k) {
 	let h = "<tr><th></th><th>req</th><th>in</th><th>out</th><th>cache r</th><th>cache w</th><th>$ equiv</th>" +
 		extra_columns.map(c => `<th>${c.title}</th>`).join("") + "</tr>";
 	for (const [k, v] of Object.entries(data)) h += `<tr><td>${label(k, v)}</td><td>${v.requests}</td><td>${fmt(v.input_tokens)}</td><td>${fmt(v.output_tokens)}</td><td>${fmt(v.cache_read)}</td><td>${fmt(v.cache_write)}</td><td>$${v.cost_usd.toFixed(2)}</td>` +
-		extra_columns.map(c => `<td>${c.cell(v)}</td>`).join("") + "</tr>";
+		extra_columns.map(c => `<td>${c.cell(v, k)}</td>`).join("") + "</tr>";
 	el.innerHTML = h;
 }
 // A usage gauge; its white mark is the share of the window already elapsed,
@@ -67,8 +67,13 @@ async function refresh() {
 	document.getElementById("alerts").innerHTML = stats.alerts.length ?
 		stats.alerts.map(a => `<div class="alert-${a.level}">⚠ ${a.text}</div>`).join("") : "none";
 	// pro_plan_pln: the $ equiv as the zł share of a month of Pro plans (rotator.pro_plan_equivalent).
+	// payment_owners: whose payments this device may mark done (payment_admins);
+	// none = no "Payment done" column.
+	const payable = stats.payment_owners || [];
 	table(document.getElementById("t-owner"), stats.by_owner,
-		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł` }],
+		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł` }].concat(
+			payable.length ? [{ title: "payment", cell: (v, k) => payable.includes(k) ?
+				`<button class="payment-done" data-owner="${k}">Payment done</button>` : "" }] : []),
 		(k, v) => k + (v.since ? ` <span class="muted">since ${v.since}</span>` : ""));
 	table(document.getElementById("t-device"), stats.by_device);
 	table(document.getElementById("t-model"), stats.by_model);
@@ -77,6 +82,27 @@ async function refresh() {
 		st.recent_events.map(e => `<div>${e.ts} — ${e.from} → ${e.to} (${e.reason})</div>`).join("") : "none";
 	document.getElementById("upd").textContent = "updated " + new Date().toLocaleTimeString();
 }
+// "Payment done": the owner's consumption is counted from now on
+// (POST /rotate/payment). One listener on the table, which refresh() rebuilds.
+document.getElementById("t-owner").addEventListener("click", async e => {
+	const button = e.target.closest("button.payment-done");
+	if (!button) return;
+	const owner = button.dataset.owner;
+	if (!confirm(`Mark ${owner}'s payment done now? Their consumption will be counted from now on.`)) return;
+	button.disabled = true;
+	const message = document.getElementById("payment-message");
+	try {
+		const r = await fetch(`/rotate/payment?owner=${encodeURIComponent(owner)}&key=${KEY}`, { method: "POST" });
+		const body = await r.json();
+		message.className = r.ok ? "muted" : "alert-warn";
+		message.textContent = r.ok ? `${owner}'s payment marked done at ${body.date}` +
+			(body.previous_date ? ` (the previous one: ${body.previous_date})` : "") : `⚠ ${body.error}`;
+	} catch (err) {
+		message.className = "alert-warn";
+		message.textContent = `⚠ ${err}`;
+	}
+	refresh();
+});
 // Poll only while the page is visible: a background tab fetches nothing, and
 // coming back to it refreshes at once instead of showing stale numbers.
 let timer = null;

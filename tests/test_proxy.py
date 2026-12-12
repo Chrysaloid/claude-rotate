@@ -337,6 +337,38 @@ check("a device outside pin_devices → 403",
       and call(path="/rotate/pin", method="DELETE").status_code == 403)
 R.PIN_DEVICES = None
 
+# --- 9b. payment endpoint ------------------------------------------------------
+R.LAST_PAYMENT_PATH = tmp / "last_payment_date.json"
+R.LAST_PAYMENTS = {}
+R.CFG.owners = {"me": R.Owner_config(devices=["laptop"]), "friend": R.Owner_config(devices=["friend-pc"])}
+R.CFG.payment_admins = ["me"]
+R.AUDIT_PATH.write_text("")
+check("payment needs auth", call(path="/rotate/payment?owner=friend", key="nope").status_code == 401)
+check("payment of an unknown owner → 404", call(path="/rotate/payment?owner=zz").status_code == 404)
+stats = call(path="/rotate/stats", method="GET").json()
+check("stats name the owners this device may mark paid", stats["payment_owners"] == ["me", "friend"]
+      and stats["by_owner"]["friend"]["since"] is None)
+r = call(path="/rotate/payment?owner=friend")
+paid = r.json()["date"]
+check("payment marked done now", r.status_code == 200 and r.json()["previous_date"] is None
+      and abs(R.parse_iso_ts(paid) - time.time()) < 5)
+check("payment written to last_payment_date.json",
+      json.loads(R.LAST_PAYMENT_PATH.read_text()) == {"friend": {"date": paid}})
+check("panel counts from the payment at once",
+      call(path="/rotate/stats", method="GET").json()["by_owner"]["friend"]["since"] == paid)
+check("a second payment names the previous one",
+      call(path="/rotate/payment?owner=friend").json()["previous_date"] == paid)
+R.LAST_PAYMENT_PATH.write_text("{broken")
+check("an unreadable file → 500, left as it is",
+      call(path="/rotate/payment?owner=me").status_code == 500 and R.LAST_PAYMENT_PATH.read_text() == "{broken")
+R.CFG.payment_admins = ["friend"]
+check("a device outside payment_admins → 403",
+      call(path="/rotate/payment?owner=me").status_code == 403
+      and call(path="/rotate/stats", method="GET").json()["payment_owners"] == [])
+R.CFG.payment_admins = None
+R.CFG.owners = {}
+R.LAST_PAYMENTS = {}
+
 # --- 10. warm prompt caches ----------------------------------------------------
 fresh_state("a", {"a": R.Account(util_5h=0.2), "b": R.Account(util_5h=0.1)})
 R.WARM_CACHE_HOLD_MAX_S, R.WARM_CACHE_MIN_TOKENS = 3600, 20000

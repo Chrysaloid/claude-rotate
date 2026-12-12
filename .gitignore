@@ -2,6 +2,7 @@
 confidential.json
 config.json5
 state.json
+last_payment_date.json
 logs/
 __pycache__/
 *.pyc

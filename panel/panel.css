@@ -61,6 +61,26 @@ td:first-child, th:first-child {
 	vertical-align: middle;
 	margin-right: .3rem
 }
+button {
+	background: #2a2f38;
+	color: #e6e6e6;
+	border: 1px solid #3a404b;
+	border-radius: 4px;
+	padding: .15rem .6rem;
+	font: inherit;
+	font-size: .85rem;
+	cursor: pointer
+}
+button:hover {
+	background: #343a45
+}
+button:disabled {
+	opacity: .5;
+	cursor: default
+}
+#payment-message {
+	margin-top: .4rem
+}
 .active {
 	color: #7dd87d;
 	font-weight: 600
