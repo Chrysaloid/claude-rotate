@@ -357,10 +357,15 @@ rate-limit headers:
 - **Alerts** — device over N tokens/hour, expensive-model usage (Opus/Fable),
   account near the switch threshold. Thresholds in `config.json5`.
 - **Consumption by owner (from last payment)** — the devices grouped by their
-  owner (`owners` in `config.json5`), each owner's whole audit log since their
-  `last_payment_date`, plus usage from before the log
-  (`initial_consumption_record`); next to the cost-equivalent column, the same
-  as a share of a month of Pro plans in zł.
+  owner (`owners` in `config.json5`; a device no owner lists is "(no owner)"),
+  each owner's whole audit log since their last payment, plus usage from before
+  the log (`initial_consumption_record`); next to the cost-equivalent column, the
+  same as a share of a month of Pro plans in zł. A device of a `payment_admins`
+  owner also gets a **Payment done** button per owner: it asks for confirmation,
+  then sets that owner's last payment to now (`POST /rotate/payment?owner=<name>`),
+  and their consumption is counted from then on. The dates are kept in
+  `last_payment_date.json` next to `state.json`, one `{"date": "<ISO 8601>"}`
+  object per owner; an owner with no entry is counted from the start of the log.
 - **Consumption (24h)** — by device / model / account, with a *cost-equivalent*
   column: what the usage would cost at API list prices (cache reads and 5-minute
   / 1-hour cache writes included) — i.e. what the subscriptions are saving you.
@@ -368,7 +373,8 @@ rate-limit headers:
 JSON endpoints: `/rotate/status` (accounts + switch events) and
 `/rotate/stats` (rollups + alerts), same `?key=` or `Authorization: Bearer`
 auth; `/rotate/pin` (POST / DELETE) pins an account (see
-[Pin an account](#pin-an-account)). Audit trail: `logs/audit.jsonl`, one JSON record per request; a request
+[Pin an account](#pin-an-account)); `POST /rotate/payment?owner=<name>` marks an
+owner's payment done (the panel's **Payment done**). Audit trail: `logs/audit.jsonl`, one JSON record per request; a request
 from Claude Code also records its `X-Claude-Code-Session-Id` as `session_id`, so
 a record can be matched to the transcript (`~/.claude/projects/.../<session
 id>.jsonl`) it belongs to. Each record of a proxied request carries the
@@ -484,11 +490,10 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `long_prompt_prices_per_mtok` | `pattern → {over_tokens, price}`: a request whose prompt (input + cache reads + cache writes) is over `over_tokens` costs `price` (like a `prices_per_mtok` entry) instead; matched like `prices_per_mtok`. An `initial_consumption_record` sums many requests, so it never gets these prices |
 | `alerts` | `device_tokens_per_hour`, `expensive_model_patterns`, `util_warn` (each optional) |
 | `codex` | the Codex CLI's `bin`, `model`, `reasoning_effort`, `timeout_s`, `concurrency` |
-| `owners{}` | `name → {devices, last_payment_date, initial_consumption_record}` for the panel's consumption by owner; a device belongs to one owner |
+| `owners{}` | `name → {devices, initial_consumption_record}` for the panel's consumption by owner; a device belongs to one owner, a device no owner lists to "(no owner)" |
 | `owners.<name>.devices` | the owner's device names, old ones included (an audit record keeps the name it was made under) |
-| `owners.<name>.last_payment_date` | ISO 8601 date (or date and time); only usage from then on is counted; left out = all of it |
-| `owners.<name>.initial_consumption_record` | `{usage: {model → {requests, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_creation_5m_input_tokens}}, date}` (each count optional; cache writes not counted as 5-minute ones are priced as 1-hour ones): usage the audit log does not hold, up to `date`; it replaces the owner's audit records before `date` and counts while `date` is at or after `last_payment_date` |
-| `default_owner` | owns every device that no owner lists |
+| `owners.<name>.initial_consumption_record` | `{usage: {model → {requests, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_creation_5m_input_tokens}}, date}` (each count optional; cache writes not counted as 5-minute ones are priced as 1-hour ones): usage the audit log does not hold, up to `date`; it replaces the owner's audit records before `date` and counts while `date` is at or after the owner's last payment (`last_payment_date.json`) |
+| `payment_admins` | owner names whose devices may mark payments done with the panel's **Payment done** button (`POST /rotate/payment`); left out or `null` = every device |
 | `weekly_usd_limit`, `pro_plan_pln` | the owners' Pro equiv column: `$ equiv / (52/12 × weekly_usd_limit) × pro_plan_pln` |
 
 ### Rotation policy
@@ -704,7 +709,7 @@ Stated plainly, in the same spirit as the [comparison](#comparison-with-similar-
 
   No restart needed (the file is opened per write). In-process rotation is on
   the roadmap.
-- **What to back up.** `confidential.json` and `config.json5` (plus `codex/`
+- **What to back up.** `confidential.json`, `config.json5` and `last_payment_date.json` (plus `codex/`
   for image accounts) — that's the whole identity of the install. `state.json` is disposable (quota state is
   re-learned from the first responses; you only lose the events history), and
   `logs/` is disposable analytics.

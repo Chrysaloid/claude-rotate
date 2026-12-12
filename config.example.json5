@@ -63,13 +63,13 @@
   },
 
   // The panel's consumption by owner (from last payment). Each owner lists their devices - old names too, since an
-  // audit record keeps the name it was made under - and is counted from last_payment_date (ISO 8601; left out =
-  // everything). initial_consumption_record holds usage the audit log does not: it stands in for the owner's records
-  // before its date, and counts while that date is at or after last_payment_date.
+  // audit record keeps the name it was made under; a device no owner lists is "(no owner)". An owner is counted from
+  // their last payment, which the panel's "Payment done" button writes into last_payment_date.json ({"alice":
+  // {"date": "<ISO 8601>"}}; no entry = everything). initial_consumption_record holds usage the audit log does not:
+  // it stands in for the owner's records before its date, and counts while that date is at or after the last payment.
   owners: {
     // "alice": {
     //   devices: ["alice-laptop", "alice-phone"],
-    //   last_payment_date: "2026-11-01",
     //   initial_consumption_record: {
     //     usage: {"claude-opus-5": {requests: 10, input_tokens: 100, output_tokens: 5000,
     //                               cache_read_input_tokens: 90000, cache_creation_input_tokens: 20000,
@@ -78,7 +78,7 @@
     //   },
     // },
   },
-  default_owner: null,            // owns every device no owner lists; null leaves them "(no owner)"
+  payment_admins: null,           // owners whose devices may mark payments done (POST /rotate/payment); null = every device
   weekly_usd_limit: 300.0,        // the owners' "Pro equiv" column: the API-equivalent $ a Pro plan's weekly limit is worth,
   pro_plan_pln: 89.99,            // and a Pro plan's monthly price in zł: $ equiv / (52/12 * weekly_usd_limit) * pro_plan_pln
 
