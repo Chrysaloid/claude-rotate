@@ -235,6 +235,10 @@ check("status shape", r.status_code == 200 and r.json()["strategy"] == "consume-
       and "accounts" in r.json())
 check("status auth via ?key=", call(path="/rotate/status?key=devkey-1", key=None,
                                     method="GET").status_code == 200)
+fresh_state(accounts={"a": {"util_7d": 0.8, "reset_7d": time.time() - 3600}})
+a = call(path="/rotate/status", method="GET").json()["accounts"]["a"]
+check("status rolls a passed weekly reset forward",
+      a["reset_7d"] > time.time() and 166 <= a["reset_7d_in_h"] <= 167 and a["effective_util_7d"] == 0)
 r = call(path="/rotate/stats", method="GET")
 check("stats returns rollups", r.status_code == 200 and "by_device" in r.json())
 r = call(path="/rotate/panel?key=devkey-1", key=None, method="GET")
