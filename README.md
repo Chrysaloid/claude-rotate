@@ -370,6 +370,10 @@ rate-limit headers:
   column: what the usage would cost at API list prices (cache reads and 5-minute
   / 1-hour cache writes included) — i.e. what the subscriptions are saving you.
 
+Every table sorts by a column when its header is clicked; a second click
+reverses the order. The choice survives the panel's refreshes (not a reload),
+and empty cells (`—`, "never") stay at the bottom either way.
+
 JSON endpoints: `/rotate/status` (accounts + switch events) and
 `/rotate/stats` (rollups + alerts), same `?key=` or `Authorization: Bearer`
 auth; `/rotate/pin` (POST / DELETE) pins an account (see
