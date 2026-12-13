@@ -618,7 +618,8 @@ def weekly_reset(name: str) -> float:
     is rolled forward by whole weeks: the new window's reset is only learned
     from the account's next reply, and until then the stale value would look
     like the soonest reset of all and draw a consume-first switch onto an
-    account whose week has just started."""
+    account whose week has just started. /rotate/status reports this value as
+    the account's reset_7d."""
     reset = STATE.accounts.get(name, Account()).reset_7d
     if not reset:
         return float("inf")
@@ -927,6 +928,10 @@ async def rotate_status(request: Request):
         if info.get("reset_5h"):
             info["reset_5h_in_min"] = max(0, round((info["reset_5h"] - now) / 60))
         if info.get("reset_7d"):
+            # The next weekly reset, rolled forward past a stored one that has
+            # passed (weekly_reset): an account unused since its week turned
+            # over would otherwise show a reset in the past.
+            info["reset_7d"] = weekly_reset(name)
             info["reset_7d_in_h"] = max(0, round((info["reset_7d"] - now) / 3600, 1))
         accounts[name] = info
     holding = holding_caches(STATE.active_account, now) if WARM_CACHE_HOLD_MAX_S > 0 else []
