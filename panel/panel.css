@@ -26,6 +26,22 @@ td, th {
 td:first-child, th:first-child {
 	text-align: left
 }
+th {
+	cursor: pointer;
+	user-select: none;
+	white-space: nowrap
+}
+th:hover {
+	color: #9ecbff
+}
+th.sorted-asc::after, th.sorted-desc::after {
+	content: " ▲";
+	font-size: .7em;
+	color: #9ecbff
+}
+th.sorted-desc::after {
+	content: " ▼"
+}
 .gauge {
 	position: relative;
 	display: inline-block;

@@ -11,13 +11,61 @@ function ago(minutes) {
 function when(iso) {
 	return `${iso.replace("T", " ").slice(0, 19)} (${ago(Math.round((Date.now() - Date.parse(iso)) / 60000))})`;
 }
-// extra_columns: [{title, cell(row, key) -> html}, ...] after the $ equiv column.
-function table(el, data, extra_columns = []) {
-	let h = "<tr><th></th><th>req</th><th>in</th><th>out</th><th>cache r</th><th>cache w</th><th>$ equiv</th>" +
+// A cell that sorts by `sort` rather than by its text: a raw number behind
+// fmt() or a unit, "" for a value that goes last whichever the direction.
+function td(html, sort) {
+	return sort === undefined ? `<td>${html}</td>` : `<td data-sort="${sort}">${html}</td>`;
+}
+// Sortable tables: a click on a column header sorts the rows by that column,
+// a second click on it reverses them. Each table keeps its column and direction
+// across refresh(), which rebuilds every table through fill_table(). An empty
+// or "—" cell sorts last in both directions; two numbers compare as numbers.
+const sort_by = {}; // table id -> {column, descending}
+function sort_key(row, column) {
+	const cell = row.cells[column];
+	const key = cell ? cell.dataset.sort ?? cell.textContent.trim() : "";
+	return key === "—" ? "" : key;
+}
+function compare_keys(a, b) {
+	const x = Number(a), y = Number(b);
+	return !isNaN(x) && !isNaN(y) ? x - y : a.localeCompare(b, undefined, { numeric: true });
+}
+function sort_table(el) {
+	const s = sort_by[el.id];
+	if (!s || el.rows.length < 2) return;
+	for (const th of el.rows[0].cells) {
+		th.className = th.cellIndex === s.column ? s.descending ? "sorted-desc" : "sorted-asc" : "";
+	}
+	const rows = Array.from(el.rows).slice(1);
+	rows.sort((a, b) => {
+		const x = sort_key(a, s.column), y = sort_key(b, s.column);
+		if (x === "" || y === "") return (x === "" ? 1 : 0) - (y === "" ? 1 : 0);
+		return s.descending ? compare_keys(y, x) : compare_keys(x, y);
+	});
+	const body = rows[0].parentElement;
+	for (const row of rows) body.appendChild(row);
+}
+function fill_table(el, html) {
+	el.innerHTML = html;
+	sort_table(el);
+}
+document.addEventListener("click", e => {
+	const th = e.target.closest("th");
+	const el = th?.closest("table");
+	if (!el?.id) return;
+	const s = sort_by[el.id];
+	sort_by[el.id] = { column: th.cellIndex, descending: s?.column === th.cellIndex && !s.descending };
+	sort_table(el);
+});
+// extra_columns: [{title, cell(row, key) -> html, sort(row, key)?}, ...] after
+// the $ equiv column; sort gives the cell's sort key, as td() does.
+function table(el, first_column, data, extra_columns = []) {
+	let h = `<tr><th>${first_column}</th><th>req</th><th>in</th><th>out</th><th>cache r</th><th>cache w</th><th>$ equiv</th>` +
 		extra_columns.map(c => `<th>${c.title}</th>`).join("") + "</tr>";
-	for (const [k, v] of Object.entries(data)) h += `<tr><td>${k}</td><td>${v.requests}</td><td>${fmt(v.input_tokens)}</td><td>${fmt(v.output_tokens)}</td><td>${fmt(v.cache_read)}</td><td>${fmt(v.cache_write)}</td><td>$${v.cost_usd.toFixed(2)}</td>` +
-		extra_columns.map(c => `<td>${c.cell(v, k)}</td>`).join("") + "</tr>";
-	el.innerHTML = h;
+	for (const [k, v] of Object.entries(data)) h += `<tr><td>${k}</td><td>${v.requests}</td>${td(fmt(v.input_tokens), v.input_tokens)}` +
+		`${td(fmt(v.output_tokens), v.output_tokens)}${td(fmt(v.cache_read), v.cache_read)}${td(fmt(v.cache_write), v.cache_write)}` +
+		td("$" + v.cost_usd.toFixed(2), v.cost_usd) + extra_columns.map(c => td(c.cell(v, k), c.sort?.(v, k))).join("") + "</tr>";
+	fill_table(el, h);
 }
 // A usage gauge; its white mark is the share of the window already elapsed,
 // i.e. where usage at a constant rate from the window's start to its reset
@@ -37,9 +85,10 @@ async function refresh() {
 		const status = d.online ? '<span class="active">● online</span>' : '<span class="muted">○ idle</span>';
 		// last_seen_min comes from the whole audit log: null only for a device with no request in it at all.
 		const seen = d.last_seen_min === null ? "never" : ago(d.last_seen_min);
-		rh += `<tr><td>${name}</td><td>${d.owner}</td><td>${status}</td><td>${seen}</td><td>${d.last_model || "—"}</td><td>${d.last_account || "—"}</td><td>${d.req_1h}</td><td>${fmt(d.tokens_1h)}</td></tr>`;
+		rh += `<tr><td>${name}</td><td>${d.owner}</td>${td(status, d.online ? "online" : "idle")}${td(seen, d.last_seen_min ?? "")}` +
+			`<td>${d.last_model || "—"}</td><td>${d.last_account || "—"}</td><td>${d.req_1h}</td>${td(fmt(d.tokens_1h), d.tokens_1h)}</tr>`;
 	}
-	document.getElementById("t-roster").innerHTML = rh;
+	fill_table(document.getElementById("t-roster"), rh);
 	let h = "";
 	for (const [name, a] of Object.entries(st.accounts)) {
 		const u = a.effective_util_5h||0, w = a.effective_util_7d||0;
@@ -62,10 +111,11 @@ async function refresh() {
 	// /rotate/status' warm_caches: each session's prompt cache; "holds" = one that
 	// makes a consume-first or priority-recovery switch off the active account wait.
 	const warm = st.warm_caches || [];
-	let wh = warm.length ? "<tr><th>device</th><th>session</th><th>model</th><th>account</th><th>cached</th><th>expires in</th><th></th></tr>" : "";
+	let wh = warm.length ? "<tr><th>device</th><th>session</th><th>model</th><th>account</th><th>cached</th><th>expires in</th><th>holds</th></tr>" : "";
 	for (const c of warm) wh += `<tr><td>${c.device}</td><td class="muted">${c.session_id.slice(0, 8)}</td><td>${c.model || "—"}</td><td>${c.account}</td>` +
-		`<td>${fmt(c.cached_tokens)}</td><td>${Math.ceil(c.expires_in_s / 60)} min</td><td>${c.holds ? '<span class="active">holds</span>' : ""}</td></tr>`;
-	document.getElementById("t-warm").innerHTML = wh;
+		`${td(fmt(c.cached_tokens), c.cached_tokens)}${td(Math.ceil(c.expires_in_s / 60) + " min", c.expires_in_s)}` +
+		`${td(c.holds ? '<span class="active">holds</span>' : "", c.holds ? 1 : 0)}</tr>`;
+	fill_table(document.getElementById("t-warm"), wh);
 	const held = st.cache_hold_since ? (Date.now() / 1000 - st.cache_hold_since) / 60 : null;
 	document.getElementById("cache-hold").textContent = held !== null ?
 		`a switch waits for these caches: ${Math.floor(held)} of at most ${Math.round(st.warm_cache_hold_max_s / 60)} min` :
@@ -76,13 +126,15 @@ async function refresh() {
 	// payment_owners: whose payments this device may mark done (payment_admins);
 	// none = no "Payment done" column.
 	const payable = stats.payment_owners || [];
-	table(document.getElementById("t-owner"), stats.by_owner,
-		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł` }].concat(
-			payable.length ? [{ title: "payment", cell: (_, k) => payable.includes(k) ?
-				`<button class="payment-done" data-owner="${k}">Payment done</button>` : "" }] : []));
-	table(document.getElementById("t-device"), stats.by_device);
-	table(document.getElementById("t-model"), stats.by_model);
-	table(document.getElementById("t-account"), stats.by_account);
+	table(document.getElementById("t-owner"), "owner", stats.by_owner,
+		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł`, sort: v => v.pro_plan_pln }].concat(
+			payable.length ? [{
+				title: "payment",
+				cell: (_, k) => (payable.includes(k) ? `<button class="payment-done" data-owner="${k}">Payment done</button>` : ""),
+			}] : []));
+	table(document.getElementById("t-device"), "device", stats.by_device);
+	table(document.getElementById("t-model"), "model", stats.by_model);
+	table(document.getElementById("t-account"), "account", stats.by_account);
 	document.getElementById("events").innerHTML = st.recent_events.length ?
 		st.recent_events.map(e => `<div>${e.ts} — ${e.from} → ${e.to} (${e.reason})</div>`).join("") : "none";
 	document.getElementById("upd").textContent = "updated " + new Date().toLocaleTimeString();
