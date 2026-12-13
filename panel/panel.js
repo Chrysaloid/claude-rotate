@@ -80,6 +80,10 @@ async function refresh() {
 		[{ title: `${Math.round(stats.pro_plan_pln)} zł Pro equiv`, cell: v => `${v.pro_plan_pln.toFixed(2)} zł` }].concat(
 			payable.length ? [{ title: "payment", cell: (_, k) => payable.includes(k) ?
 				`<button class="payment-done" data-owner="${k}">Payment done</button>` : "" }] : []));
+	// Each owner's last payment (by_owner's since, from last_payment_date.json),
+	// rebuilt on every refresh so the "ago" stays current; owners never paid are left out.
+	document.getElementById("payment-dates").innerHTML = Object.entries(stats.by_owner)
+		.filter(([, v]) => v.since).map(([k, v]) => `<div>${k}'s last payment: ${when(v.since)}</div>`).join("");
 	table(document.getElementById("t-device"), stats.by_device);
 	table(document.getElementById("t-model"), stats.by_model);
 	table(document.getElementById("t-account"), stats.by_account);
@@ -88,23 +92,21 @@ async function refresh() {
 	document.getElementById("upd").textContent = "updated " + new Date().toLocaleTimeString();
 }
 // "Payment done": the owner's consumption is counted from now on
-// (POST /rotate/payment). One listener on the table, which refresh() rebuilds.
+// (POST /rotate/payment), and refresh() shows the new date in #payment-dates.
+// A refused or failed request is shown in #payment-error until the next click.
+// One listener on the table, which refresh() rebuilds.
 document.getElementById("t-owner").addEventListener("click", async e => {
 	const button = e.target.closest("button.payment-done");
 	if (!button) return;
 	const owner = button.dataset.owner;
 	if (!confirm(`Mark ${owner}'s payment done now? Their consumption will be counted from now on.`)) return;
 	button.disabled = true;
-	const message = document.getElementById("payment-message");
+	const error = document.getElementById("payment-error");
 	try {
 		const r = await fetch(`/rotate/payment?owner=${encodeURIComponent(owner)}&key=${KEY}`, { method: "POST" });
-		const body = await r.json();
-		message.className = r.ok ? "muted" : "alert-warn";
-		message.textContent = r.ok ? `${owner}'s payment marked done at ${when(body.date)}` +
-			(body.previous_date ? `; the previous one: ${when(body.previous_date)}` : "") : `⚠ ${body.error}`;
+		error.textContent = r.ok ? "" : `⚠ ${(await r.json()).error}`;
 	} catch (err) {
-		message.className = "alert-warn";
-		message.textContent = `⚠ ${err}`;
+		error.textContent = `⚠ ${err}`;
 	}
 	refresh();
 });

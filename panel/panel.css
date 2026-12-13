@@ -78,7 +78,7 @@ button:disabled {
 	opacity: .5;
 	cursor: default
 }
-#payment-message {
+#payment-dates, #payment-error {
 	margin-top: .4rem
 }
 .active {
