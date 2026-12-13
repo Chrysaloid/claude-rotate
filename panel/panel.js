@@ -20,7 +20,17 @@ function td(html, sort) {
 // a second click on it reverses them. Each table keeps its column and direction
 // across refresh(), which rebuilds every table through fill_table(). An empty
 // or "—" cell sorts last in both directions; two numbers compare as numbers.
-const sort_by = {}; // table id -> {column, descending}
+// sort_by: table id -> {title, descending}, title being the header text of the
+// column to sort by. Its entries here are each table's sort until a header is
+// clicked; a table with no entry, or a title no header has, keeps the server's order.
+const sort_by = {
+	"t-roster": { title: "last seen", descending: false },
+	"t-warm": { title: "expires in", descending: false },
+	"t-owner": { title: "$ equiv", descending: true },
+	"t-device": { title: "$ equiv", descending: true },
+	"t-model": { title: "$ equiv", descending: true },
+	"t-account": { title: "$ equiv", descending: true },
+};
 function sort_key(row, column) {
 	const cell = row.cells[column];
 	const key = cell ? cell.dataset.sort ?? cell.textContent.trim() : "";
@@ -33,12 +43,14 @@ function compare_keys(a, b) {
 function sort_table(el) {
 	const s = sort_by[el.id];
 	if (!s || el.rows.length < 2) return;
+	const column = Array.from(el.rows[0].cells).findIndex(th => th.textContent === s.title);
+	if (column < 0) return;
 	for (const th of el.rows[0].cells) {
-		th.className = th.cellIndex === s.column ? s.descending ? "sorted-desc" : "sorted-asc" : "";
+		th.className = th.cellIndex === column ? s.descending ? "sorted-desc" : "sorted-asc" : "";
 	}
 	const rows = Array.from(el.rows).slice(1);
 	rows.sort((a, b) => {
-		const x = sort_key(a, s.column), y = sort_key(b, s.column);
+		const x = sort_key(a, column), y = sort_key(b, column);
 		if (x === "" || y === "") return (x === "" ? 1 : 0) - (y === "" ? 1 : 0);
 		return s.descending ? compare_keys(y, x) : compare_keys(x, y);
 	});
@@ -53,8 +65,8 @@ document.addEventListener("click", e => {
 	const th = e.target.closest("th");
 	const el = th?.closest("table");
 	if (!el?.id) return;
-	const s = sort_by[el.id];
-	sort_by[el.id] = { column: th.cellIndex, descending: s?.column === th.cellIndex && !s.descending };
+	const s = sort_by[el.id], title = th.textContent;
+	sort_by[el.id] = { title, descending: s?.title === title && !s.descending };
 	sort_table(el);
 });
 // extra_columns: [{title, cell(row, key) -> html, sort(row, key)?}, ...] after

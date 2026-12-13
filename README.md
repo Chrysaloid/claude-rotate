@@ -371,8 +371,10 @@ rate-limit headers:
   / 1-hour cache writes included) — i.e. what the subscriptions are saving you.
 
 Every table sorts by a column when its header is clicked; a second click
-reverses the order. The choice survives the panel's refreshes (not a reload),
-and empty cells (`—`, "never") stay at the bottom either way.
+reverses the order. The choice survives the panel's refreshes; a reload goes
+back to the defaults (`sort_by` in `panel/panel.js`: devices by last seen, warm
+caches by expiry, consumption by cost-equivalent, highest first). Empty cells
+(`—`, "never") stay at the bottom either way.
 
 JSON endpoints: `/rotate/status` (accounts + switch events) and
 `/rotate/stats` (rollups + alerts), same `?key=` or `Authorization: Bearer`
