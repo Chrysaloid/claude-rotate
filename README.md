@@ -366,6 +366,7 @@ rate-limit headers:
   and their consumption is counted from then on. The dates are kept in
   `last_payment_date.json` next to `state.json`, one `{"date": "<ISO 8601>"}`
   object per owner; an owner with no entry is counted from the start of the log.
+  Under the table, each paid owner's last payment and how long ago it was.
 - **Consumption (24h)** — by device / model / account, with a *cost-equivalent*
   column: what the usage would cost at API list prices (cache reads and 5-minute
   / 1-hour cache writes included) — i.e. what the subscriptions are saving you.
