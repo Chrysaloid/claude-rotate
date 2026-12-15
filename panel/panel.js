@@ -81,11 +81,13 @@ function table(el, first_column, data, extra_columns = []) {
 }
 // A usage gauge; its white mark is the share of the window already elapsed,
 // i.e. where usage at a constant rate from the window's start to its reset
-// would stand now. No mark when the reset is unknown or already past.
+// would stand now. No mark when the reset is unknown or already past. Any use
+// above 0 gets the "used" class, whose minimum width keeps a 1% fill visible.
 function gauge(used, reset, period_s, hot) {
 	const left = reset - Date.now() / 1000;
 	const pace = reset && left > 0 ? Math.min(100, Math.max(0, (1 - left / period_s) * 100)) : null;
-	return `<span class="gauge"><i class="${hot ? "hot" : ""}" style="width:${Math.min(100, used * 100)}%"></i>` +
+	const classes = [hot ? "hot" : "", used > 0 ? "used" : ""].filter(Boolean).join(" ");
+	return `<span class="gauge"><i class="${classes}" style="width:${Math.min(100, used * 100)}%"></i>` +
 	(pace !== null ? `<em style="left:${pace}%" title="constant-rate pace: ${pace.toFixed(0)}% of the window elapsed"></em>` : "") + "</span>";
 }
 async function refresh() {

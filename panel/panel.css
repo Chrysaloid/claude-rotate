@@ -48,7 +48,8 @@ th.sorted-desc::after {
 	width: 220px;
 	height: 12px;
 	background: #2a2f38;
-	border-radius: 6px;
+	--gauge-radius: 6px;
+	border-radius: var(--gauge-radius);
 	overflow: hidden;
 	vertical-align: middle;
 	margin: 0 .6rem
@@ -57,6 +58,10 @@ th.sorted-desc::after {
 	display: block;
 	height: 100%;
 	background: #4caf7d
+}
+/* the rounded end clips a narrower fill to nothing, so any use shows at least that wide */
+.gauge i.used {
+	min-width: var(--gauge-radius)
 }
 .gauge i.hot {
 	background: #e0664d
