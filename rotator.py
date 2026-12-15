@@ -26,7 +26,7 @@ Per request, the proxy:
      account is spent (hold_max_s), so unattended runs finish on their own.
 
 GET /rotate/status (device-key auth) returns live state for the admin page;
-GET /rotate/panel serves that page, whose HTML, CSS and JS live in panel/.
+GET /rotate/panel serves that page, whose HTML, CSS, JS and icon live in panel/.
 POST /rotate/pin?account=<name> switches every device to that account now and
 pins it there; DELETE /rotate/pin releases the pin (pin_devices may do both).
 POST /rotate/payment?owner=<name> - the panel's "Payment done" button - marks
@@ -1510,15 +1510,17 @@ async def rotate_payment(request: Request):
     return {"owner": name, "date": date, "previous_date": previous.date if previous else None}
 
 
-# The panel's page, style and script live in panel/ and are read per request,
-# so editing them needs no restart. Only the page asks for a device key: the
-# stylesheet and script hold no data — they fetch it from /rotate/status and
-# /rotate/stats with the page's ?key=. All three are sent with no-cache: without
-# a Cache-Control header a browser may reuse an old panel.js for hours after an
-# edit or deploy, while the page itself comes fresh. no-cache still lets it
-# revalidate with the ETag and get a 304 when nothing changed.
+# The panel's page, style, script and icon live in panel/ and are read per
+# request, so editing them needs no restart. Only the page asks for a device
+# key: the stylesheet, script and icon hold no data — the script fetches it from
+# /rotate/status and /rotate/stats with the page's ?key=. All of them are sent
+# with no-cache: without a Cache-Control header a browser may reuse an old
+# panel.js for hours after an edit or deploy, while the page itself comes fresh.
+# no-cache still lets it revalidate with the ETag and get a 304 when nothing
+# changed.
 PANEL_DIR = ROOT / "panel"
-PANEL_ASSETS = {"panel.css": "text/css", "panel.js": "text/javascript"}
+PANEL_ASSETS = {"panel.css": "text/css", "panel.js": "text/javascript",
+                "favicon.svg": "image/svg+xml"}
 PANEL_HEADERS = {"cache-control": "no-cache"}
 
 
