@@ -28,7 +28,9 @@ Per request, the proxy:
 GET /rotate/status (device-key auth) returns live state for the admin page;
 GET /rotate/panel serves that page, whose HTML, CSS, JS and icon live in panel/.
 POST /rotate/pin?account=<name> switches every device to that account now and
-pins it there; DELETE /rotate/pin releases the pin (pin_devices may do both).
+pins it there; DELETE /rotate/pin releases the pin; DELETE /rotate/cache_hold -
+the panel's "Ignore and switch now" - makes a switch that warm prompt caches
+hold go ahead now (pin_devices may do all three).
 POST /rotate/payment?owner=<name> - the panel's "Payment done" button - marks
 an owner's payment done now in last_payment_date.json (payment_admins may).
 """
@@ -913,7 +915,8 @@ def rate_limit_fields(headers: httpx.Headers) -> dict:
 
 @app.get("/rotate/status")
 async def rotate_status(request: Request):
-    if device_from_request(request) is None:
+    device = device_from_request(request)
+    if device is None:
         return JSONResponse({"error": "unknown device key"}, status_code=401)
     now = time.time()
     accounts = {}
@@ -949,7 +952,11 @@ async def rotate_status(request: Request):
         "warm_cache_min_tokens": WARM_CACHE_MIN_TOKENS,
         # Set while warm caches hold a voluntary switch (cache_hold); with
         # warm_cache_hold_max_s it says when the switch goes ahead regardless.
+        # cache_hold_to: the account it would move to (DELETE /rotate/cache_hold).
         "cache_hold_since": STATE.cache_hold_since,
+        "cache_hold_to": pick_account() if STATE.cache_hold_since is not None else None,
+        # Whether this device may pin and skip a cache hold (pin_devices).
+        "may_pin": PIN_DEVICES is None or device in PIN_DEVICES,
         "warm_caches": warm_caches,  # the soonest to expire first
         "accounts": accounts,
         "codex_accounts": {
@@ -1032,6 +1039,31 @@ async def rotate_unpin(request: Request):
             record_event("unpin", released, released, f"released by {device}")
             save_state()
     return {"active_account": STATE.active_account, "released": released}
+
+
+@app.delete("/rotate/cache_hold")
+async def rotate_skip_cache_hold(request: Request):
+    """Ignore the warm prompt caches that hold a voluntary switch (cache_hold)
+    and make that switch now - the panel's "Ignore and switch now": every
+    device moves to the account pick_account() chooses, as a "switch" event
+    with the reason "cache hold skipped by <device>". The sessions whose caches
+    held it write their prompts again there. 409 when no switch is held, or the
+    account it would move to is no longer usable. pin_devices may do it."""
+    device, refusal = pinning_device(request)
+    if refusal is not None:
+        return refusal
+    async with state_lock:
+        previous = STATE.active_account
+        nxt = pick_account()
+        if STATE.cache_hold_since is None or nxt == previous or not usable(nxt):
+            return JSONResponse({"error": "no switch is waiting for warm prompt caches"}, status_code=409)
+        STATE.active_account = nxt
+        STATE.last_switch_ts = time.time()
+        STATE.cache_hold_since = None
+        record_event("switch", previous, nxt, f"cache hold skipped by {device}",
+                     utilization(previous) if previous else None)
+        save_state()
+    return {"active_account": nxt, "previous_account": previous}
 
 
 def presented_device_key(request: Request) -> tuple[str, str]:

@@ -380,7 +380,9 @@ caches by expiry, consumption by cost-equivalent, highest first). Empty cells
 JSON endpoints: `/rotate/status` (accounts + switch events) and
 `/rotate/stats` (rollups + alerts), same `?key=` or `Authorization: Bearer`
 auth; `/rotate/pin` (POST / DELETE) pins an account (see
-[Pin an account](#pin-an-account)); `POST /rotate/payment?owner=<name>` marks an
+[Pin an account](#pin-an-account)); `DELETE /rotate/cache_hold` makes a switch
+that warm prompt caches hold go ahead now (the panel's **Ignore and switch
+now**); `POST /rotate/payment?owner=<name>` marks an
 owner's payment done (the panel's **Payment done**). Audit trail: `logs/audit.jsonl`, one JSON record per request; a request
 from Claude Code also records its `X-Claude-Code-Session-Id` as `session_id`, so
 a record can be matched to the transcript (`~/.claude/projects/.../<session
@@ -490,7 +492,7 @@ migrates first too; `rotator.py` refuses to start on the old layout.
 | `switch_margin` | hysteresis: a threshold switch needs a candidate this much better (default 0.05) |
 | `consume_first_margin_s` | proactive switch only if the candidate's weekly reset is this much sooner (default 3600) |
 | `hold_max_s` | when *every* account is spent, hold the request open up to this long waiting for a window reset instead of returning 429 (default 0 = off) |
-| `pin_devices` | device names that may pin an account through `/rotate/pin` (see [Pin an account](#pin-an-account)); left out or `null` = every device |
+| `pin_devices` | device names that may pin an account through `/rotate/pin` (see [Pin an account](#pin-an-account)) and skip a cache hold through `DELETE /rotate/cache_hold`; left out or `null` = every device |
 | `warm_cache_hold_max_s` | how long at most a consume-first or priority-recovery switch waits for warm prompt caches on the active account — see *Warm prompt caches* below (default 3600; 0 = off) |
 | `warm_cache_min_tokens` | only a session whose cached prompt is at least this big makes a switch wait (default 20000) |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cache hit]` $ per MTok for the cost columns, by substring of the model id; the first pattern the id contains wins, so put a version (`opus-5-5`) before its family (`opus`). A missing cache-hit price, and the 5-minute and 1-hour cache writes (a write not reported as 5-minute is a 1-hour one), are factors of the input price: `DEFAULT_CACHE_READ_FACTOR`, `CACHE_WRITE_5M_FACTOR` and `CACHE_WRITE_1H_FACTOR` in `rotator.py` |
@@ -536,7 +538,10 @@ weekly window under `switch_threshold_7d` — its own values from
   wait: the active account is no longer usable then. `/rotate/status` lists the
   caches as `warm_caches` and the panel shows them; they are kept in
   `state.json`. The API keeps a cache *at most* its TTL, so this is an
-  estimate.
+  estimate. While a switch is held, the panel names the account it waits to
+  move to and offers **Ignore and switch now** (`DELETE /rotate/cache_hold`,
+  for `pin_devices`), which makes the switch at once - a `switch` event, reason
+  `cache hold skipped by <device>`.
 - **Hold-until-reset** (`hold_max_s` > 0): when every account is spent, the
   proxy keeps the request open and retries after the soonest 5h reset instead
   of failing — an unattended CI/agent run finishes on its own instead of dying
