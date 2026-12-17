@@ -130,9 +130,13 @@ async function refresh() {
 		`${td(fmt(c.cached_tokens), c.cached_tokens)}${td(Math.ceil(c.expires_in_s / 60) + " min", c.expires_in_s)}` +
 		`${td(c.holds ? '<span class="active">holds</span>' : "", c.holds ? 1 : 0)}</tr>`;
 	fill_table(document.getElementById("t-warm"), wh);
+	// cache_hold_to: the account a held switch waits to move to; may_pin: this
+	// device may skip the hold (pin_devices) - the "Ignore and switch now" button.
 	const held = st.cache_hold_since ? (Date.now() / 1000 - st.cache_hold_since) / 60 : null;
-	document.getElementById("cache-hold").textContent = held !== null ?
-		`a switch waits for these caches: ${Math.floor(held)} of at most ${Math.round(st.warm_cache_hold_max_s / 60)} min` :
+	const to = st.cache_hold_to && st.cache_hold_to !== st.active_account ? st.cache_hold_to : null;
+	document.getElementById("cache-hold").innerHTML = held !== null ?
+		`a switch${to ? ` to <b>${to}</b>` : ""} waits for these caches: ${Math.floor(held)} of at most ${Math.round(st.warm_cache_hold_max_s / 60)} min` +
+		(to && st.may_pin ? ` <button class="skip-cache-hold" data-to="${to}">Ignore and switch now</button>` : "") :
 		warm.length ? "" : "none";
 	document.getElementById("alerts").innerHTML = stats.alerts.length ?
 		stats.alerts.map(a => `<div class="alert-${a.level}">⚠ ${a.text}</div>`).join("") : "none";
@@ -170,6 +174,26 @@ document.getElementById("t-owner").addEventListener("click", async e => {
 	const error = document.getElementById("payment-error");
 	try {
 		const r = await fetch(`/rotate/payment?owner=${encodeURIComponent(owner)}&key=${KEY}`, { method: "POST" });
+		error.textContent = r.ok ? "" : `⚠ ${(await r.json()).error}`;
+	} catch (err) {
+		error.textContent = `⚠ ${err}`;
+	}
+	refresh();
+});
+// "Ignore and switch now": after a confirmation, the switch the warm caches
+// hold happens at once (DELETE /rotate/cache_hold), and refresh() shows the
+// new active account.
+// A refused or failed request is shown in #cache-hold-error until the next click.
+// One listener on #cache-hold, whose content refresh() rebuilds.
+document.getElementById("cache-hold").addEventListener("click", async e => {
+	const button = e.target.closest("button.skip-cache-hold");
+	if (!button) return;
+	const to = button.dataset.to;
+	if (!confirm(`Switch every device to ${to} now? The sessions with warm caches on the active account will write their prompts again on ${to}.`)) return;
+	button.disabled = true;
+	const error = document.getElementById("cache-hold-error");
+	try {
+		const r = await fetch(`/rotate/cache_hold?key=${KEY}`, { method: "DELETE" });
 		error.textContent = r.ok ? "" : `⚠ ${(await r.json()).error}`;
 	} catch (err) {
 		error.textContent = `⚠ ${err}`;

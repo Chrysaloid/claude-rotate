@@ -401,4 +401,30 @@ check("status lists the warm cache as holding",
 r = call(path="/rotate/panel/panel.js", key=None, method="GET")
 check("panel shows the warm caches", "warm_caches" in r.text)
 
+# --- 10b. skipping a cache hold -------------------------------------------------
+check("no held switch → 409", call(path="/rotate/cache_hold", method="DELETE").status_code == 409
+      and R.STATE.active_account == "a")
+# b's week resets sooner: consume-first wants b, and the cache on a held that switch
+R.STATE.accounts["a"].reset_7d = time.time() + 500000
+R.STATE.accounts["b"].reset_7d = time.time() + 100000
+R.STATE.cache_hold_since = time.time() - 60
+st = call(path="/rotate/status", method="GET").json()
+check("status names the held switch's target", st["cache_hold_to"] == "b" and st["may_pin"] is True)
+R.PIN_DEVICES = ["phone"]
+check("a device outside pin_devices → 403",
+      call(path="/rotate/cache_hold", method="DELETE").status_code == 403
+      and call(path="/rotate/status", method="GET").json()["may_pin"] is False
+      and R.STATE.active_account == "a")
+R.PIN_DEVICES = None
+r = call(path="/rotate/cache_hold", method="DELETE")
+check("skip switches at once", r.status_code == 200 and r.json() == {"active_account": "b", "previous_account": "a"}
+      and R.STATE.active_account == "b" and R.STATE.cache_hold_since is None)
+check("skip recorded as a switch naming the device",
+      R.STATE.events[-1].type == "switch" and R.STATE.events[-1].reason == "cache hold skipped by laptop")
+check("status shows no hold after it", call(path="/rotate/status", method="GET").json()["cache_hold_to"] is None)
+fresh_state("a", {"a": R.Account(util_5h=0.2), "b": R.Account(util_5h=0.9)})
+R.STATE.cache_hold_since = time.time()
+check("an unusable target → 409", call(path="/rotate/cache_hold", method="DELETE").status_code == 409
+      and R.STATE.active_account == "a")
+
 print(f"\nall {PASS} checks passed")
